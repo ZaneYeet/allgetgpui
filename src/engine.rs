@@ -1,0 +1,966 @@
+//! Parallel, low-RAM execution engine for WinGet, Scoop, and Chocolatey.
+//!
+//! Improvements for responsiveness and live progress:
+//! - Streams stdout splitting on **both `\n` and `\r`** so WinGet/Scoop inline
+//!   progress bars emit real-time `%`, download speed, and ETA immediately.
+//! - Drains stderr on a helper thread so child processes never deadlock on a full pipe.
+//! - Tracks elapsed/speed/ETA via `ProgressTracker`.
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::dedup::{deduplicate_search_results, deduplicate_updates};
+use crate::elevation::ElevatedSession;
+use crate::error::{ParcelError, Result};
+use crate::logger;
+use crate::model::{
+    is_safe_package_id, GroupedPackage, InstalledApp, ManagerAvailability, PackageManager,
+    PackageVariant, TaskKind, UpdateItem,
+};
+use crate::parser::{
+    parse_choco_list, parse_choco_outdated, parse_choco_search, parse_progress_line,
+    parse_scoop_list, parse_scoop_search, parse_scoop_status, parse_winget_list,
+    parse_winget_search, parse_winget_upgrades,
+};
+use crate::progress::{ProgressSnapshot, ProgressTracker};
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Build a hidden-window `Command` so console windows never flash on screen.
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Resolve the executable path of a package manager without invoking `where.exe`.
+fn locate_executable(manager: PackageManager) -> Option<Box<str>> {
+    match manager {
+        PackageManager::Winget => find_on_path(&["winget.exe"]).or_else(|| {
+            dirs::data_local_dir()
+                .map(|p| p.join("Microsoft").join("WindowsApps").join("winget.exe"))
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned().into_boxed_str())
+        }),
+        PackageManager::Scoop => find_on_path(&["scoop.cmd", "scoop.ps1"]).or_else(|| {
+            dirs::home_dir()
+                .map(|p| p.join("scoop").join("shims").join("scoop.cmd"))
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned().into_boxed_str())
+        }),
+        PackageManager::Chocolatey => find_on_path(&["choco.exe"]).or_else(|| {
+            let fallback = PathBuf::from(r"C:\ProgramData\chocolatey\bin\choco.exe");
+            fallback
+                .exists()
+                .then(|| fallback.to_string_lossy().into_owned().into_boxed_str())
+        }),
+    }
+}
+
+fn find_on_path(names: &[&str]) -> Option<Box<str>> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned().into_boxed_str());
+            }
+        }
+    }
+    None
+}
+
+/// Probe which package managers are installed on this system.
+#[must_use]
+pub fn detect_managers() -> ManagerAvailability {
+    let winget_path = locate_executable(PackageManager::Winget);
+    let scoop_path = locate_executable(PackageManager::Scoop);
+    let choco_path = locate_executable(PackageManager::Chocolatey);
+    logger::info(&format!(
+        "Detected managers: winget={}, scoop={}, choco={}",
+        winget_path.is_some(),
+        scoop_path.is_some(),
+        choco_path.is_some()
+    ));
+    ManagerAvailability {
+        winget: winget_path.is_some(),
+        scoop: scoop_path.is_some(),
+        chocolatey: choco_path.is_some(),
+        winget_path,
+        scoop_path,
+        choco_path,
+    }
+}
+
+/// Run a read-only CLI command and collect UTF-8 stdout (capped to avoid runaway memory).
+fn run_capture(program: &str, args: &[&str]) -> Result<String> {
+    const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+    let output = hidden_command(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()?;
+    let slice = if output.stdout.len() > MAX_CAPTURE_BYTES {
+        &output.stdout[..MAX_CAPTURE_BYTES]
+    } else {
+        &output.stdout[..]
+    };
+    Ok(String::from_utf8_lossy(slice).into_owned())
+}
+
+/// Search WinGet, Scoop, and Chocolatey **in parallel** and deduplicate to one row per app.
+#[allow(dead_code)]
+#[must_use]
+pub fn search_all_parallel(
+    query: &str,
+    availability: &ManagerAvailability,
+) -> (Vec<GroupedPackage>, Vec<String>) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut all_variants: Vec<PackageVariant> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    std::thread::scope(|scope| {
+        let winget_handle = availability.winget_path.as_deref().map(|exe| {
+            scope.spawn(move || {
+                let raw = run_capture(
+                    exe,
+                    &[
+                        "search",
+                        trimmed,
+                        "--accept-source-agreements",
+                        "--disable-interactivity",
+                    ],
+                )?;
+                Ok::<_, ParcelError>(parse_winget_search(&raw))
+            })
+        });
+
+        let scoop_handle = availability.scoop_path.as_deref().map(|exe| {
+            scope.spawn(move || {
+                let raw = run_capture(exe, &["search", trimmed])?;
+                Ok::<_, ParcelError>(parse_scoop_search(&raw))
+            })
+        });
+
+        let choco_handle = availability.choco_path.as_deref().map(|exe| {
+            scope.spawn(move || {
+                let raw = run_capture(exe, &["search", trimmed, "--limit-output"])?;
+                Ok::<_, ParcelError>(parse_choco_search(&raw))
+            })
+        });
+
+        for (label, handle) in [
+            ("Winget", winget_handle),
+            ("Scoop", scoop_handle),
+            ("Chocolatey", choco_handle),
+        ] {
+            if let Some(h) = handle {
+                match h.join() {
+                    Ok(Ok(mut items)) => all_variants.append(&mut items),
+                    Ok(Err(err)) => {
+                        logger::warn(&format!("Search {label} error: {err}"));
+                        warnings.push(format!("{label}: {err}"));
+                    }
+                    Err(_) => warnings.push(format!("{label}: worker exited unexpectedly")),
+                }
+            }
+        }
+    });
+
+    (deduplicate_search_results(all_variants, trimmed), warnings)
+}
+
+/// Snapshot installed apps and available updates across all managers **in parallel**.
+///
+/// Updates always preserve the app's original package manager first, falling back to
+/// `WinGet > Scoop > Chocolatey`.
+#[must_use]
+pub fn scan_installed_and_updates(
+    availability: &ManagerAvailability,
+) -> (Vec<InstalledApp>, Vec<UpdateItem>, Vec<String>) {
+    let mut installed = Vec::new();
+    let mut raw_updates = Vec::new();
+    let mut warnings = Vec::new();
+
+    std::thread::scope(|scope| {
+        let winget_list = availability.winget_path.as_deref().map(|exe| {
+            scope.spawn(move || {
+                let raw = run_capture(
+                    exe,
+                    &[
+                        "list",
+                        "--accept-source-agreements",
+                        "--disable-interactivity",
+                    ],
+                )?;
+                Ok::<_, ParcelError>(parse_winget_list(&raw))
+            })
+        });
+
+        let winget_upg = availability.winget_path.as_deref().map(|exe| {
+            scope.spawn(move || {
+                let raw = run_capture(
+                    exe,
+                    &[
+                        "upgrade",
+                        "--accept-source-agreements",
+                        "--disable-interactivity",
+                    ],
+                )?;
+                Ok::<_, ParcelError>(parse_winget_upgrades(&raw))
+            })
+        });
+
+        let scoop_list = availability.scoop_path.as_deref().map(|exe| {
+            scope.spawn(move || {
+                let raw = run_capture(exe, &["list"])?;
+                Ok::<_, ParcelError>(parse_scoop_list(&raw))
+            })
+        });
+
+        let scoop_status = availability.scoop_path.as_deref().map(|exe| {
+            scope.spawn(move || {
+                let raw = run_capture(exe, &["status"])?;
+                Ok::<_, ParcelError>(parse_scoop_status(&raw))
+            })
+        });
+
+        let choco_list = availability.choco_path.as_deref().map(|exe| {
+            scope.spawn(move || {
+                let raw = run_capture(exe, &["list", "--limit-output"])?;
+                Ok::<_, ParcelError>(parse_choco_list(&raw))
+            })
+        });
+
+        let choco_outdated = availability.choco_path.as_deref().map(|exe| {
+            scope.spawn(move || {
+                let raw = run_capture(exe, &["outdated", "-r"])?;
+                Ok::<_, ParcelError>(parse_choco_outdated(&raw))
+            })
+        });
+
+        for (label, handle) in [
+            ("Winget list", winget_list),
+            ("Scoop list", scoop_list),
+            ("Choco list", choco_list),
+        ] {
+            if let Some(h) = handle {
+                match h.join() {
+                    Ok(Ok(mut items)) => installed.append(&mut items),
+                    Ok(Err(err)) => {
+                        logger::warn(&format!("{label} error: {err}"));
+                        warnings.push(format!("{label}: {err}"));
+                    }
+                    Err(_) => warnings.push(format!("{label}: worker exited unexpectedly")),
+                }
+            }
+        }
+
+        for (label, handle) in [
+            ("Winget updates", winget_upg),
+            ("Scoop status", scoop_status),
+            ("Choco outdated", choco_outdated),
+        ] {
+            if let Some(h) = handle {
+                match h.join() {
+                    Ok(Ok(mut items)) => raw_updates.append(&mut items),
+                    Ok(Err(err)) => {
+                        logger::warn(&format!("{label} error: {err}"));
+                        warnings.push(format!("{label}: {err}"));
+                    }
+                    Err(_) => warnings.push(format!("{label}: worker exited unexpectedly")),
+                }
+            }
+        }
+    });
+
+    installed.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+
+    let updates = deduplicate_updates(raw_updates, &installed);
+    logger::info(&format!(
+        "Scan complete: {} installed, {} updates, {} warnings",
+        installed.len(),
+        updates.len(),
+        warnings.len()
+    ));
+    (installed, updates, warnings)
+}
+
+/// Build CLI arguments for an install/update/uninstall invocation.
+fn build_args(
+    manager: PackageManager,
+    kind: TaskKind,
+    package_id: &str,
+    silent: bool,
+) -> Vec<String> {
+    match manager {
+        PackageManager::Winget => {
+            let mut args = vec![
+                match kind {
+                    TaskKind::Install => "install",
+                    TaskKind::Update => "upgrade",
+                    TaskKind::Uninstall => "uninstall",
+                }
+                .to_string(),
+                "--id".to_string(),
+                package_id.to_string(),
+                "--exact".to_string(),
+                "--accept-package-agreements".to_string(),
+                "--accept-source-agreements".to_string(),
+                "--disable-interactivity".to_string(),
+            ];
+            if silent {
+                args.push("--silent".to_string());
+            }
+            args
+        }
+        PackageManager::Scoop => vec![
+            match kind {
+                TaskKind::Install => "install",
+                TaskKind::Update => "update",
+                TaskKind::Uninstall => "uninstall",
+            }
+            .to_string(),
+            package_id.to_string(),
+        ],
+        PackageManager::Chocolatey => {
+            let args = vec![
+                match kind {
+                    TaskKind::Install => "install",
+                    TaskKind::Update => "upgrade",
+                    TaskKind::Uninstall => "uninstall",
+                }
+                .to_string(),
+                package_id.to_string(),
+                "-y".to_string(),
+                "--no-color".to_string(),
+            ];
+            // Note: do NOT pass --limit-output on install/upgrade because Choco hides
+            // download % progress when --limit-output is set!
+            let _ = silent;
+            args
+        }
+    }
+}
+
+/// Execute a package operation locally in the current process (unelevated or inside helper).
+///
+/// Splits stdout on both `\r` and `\n` so WinGet/Scoop inline progress bars update immediately,
+/// and drains stderr concurrently so the child process can never deadlock on a full pipe.
+pub fn execute_package_local(
+    manager: PackageManager,
+    kind: TaskKind,
+    package_id: &str,
+    silent: bool,
+    cancel: Option<&AtomicBool>,
+    on_pid: &mut dyn FnMut(u32),
+    on_progress: &mut dyn FnMut(ProgressSnapshot),
+) -> Result<()> {
+    if !is_safe_package_id(package_id) {
+        return Err(ParcelError::InvalidPackageId(package_id.to_string()));
+    }
+    let exe = locate_executable(manager).ok_or(ParcelError::ManagerUnavailable {
+        manager: manager.display_label(),
+    })?;
+    let args = build_args(manager, kind, package_id, silent);
+
+    let mut tracker = ProgressTracker::new();
+    on_progress(ProgressSnapshot::initial("Starting…"));
+
+    let mut child = hidden_command(&exe)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    on_pid(child.id());
+
+    // Drain stderr on a tiny thread to prevent deadlocks when a manager emits lots of warnings.
+    let last_stderr = Arc::new(Mutex::new(String::new()));
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        let holder = last_stderr.clone();
+        std::thread::Builder::new()
+            .name("parcel-stderr".into())
+            .spawn(move || {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = err_pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(last) = chunk.lines().rev().find(|l| !l.trim().is_empty())
+                        && let Ok(mut guard) = holder.lock()
+                    {
+                        guard.clear();
+                        guard.push_str(last.trim());
+                    }
+                }
+            })
+            .ok()
+    });
+
+    let mut last_error_line = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 2048];
+        let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+        let mut last_heartbeat = Instant::now();
+
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                let _ = child.kill();
+                return Err(ParcelError::Cancelled);
+            }
+
+            let n = stdout.read(&mut buf)?;
+            if n == 0 {
+                if !line_buf.is_empty() {
+                    let text = String::from_utf8_lossy(&line_buf);
+                    if let Some(parsed) = parse_progress_line(&text)
+                        && let Some(snap) = tracker.update(&parsed, Instant::now())
+                    {
+                        on_progress(snap);
+                    }
+                }
+                break;
+            }
+
+            for &byte in &buf[..n] {
+                if byte == b'\n' || byte == b'\r' {
+                    if !line_buf.is_empty() {
+                        let text = String::from_utf8_lossy(&line_buf);
+                        let now = Instant::now();
+                        if let Some(parsed) = parse_progress_line(&text)
+                            && let Some(snap) = tracker.update(&parsed, now)
+                        {
+                            on_progress(snap);
+                            last_heartbeat = now;
+                        }
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() && trimmed.len() <= 200 {
+                            last_error_line.clear();
+                            last_error_line.push_str(trimmed);
+                        }
+                        line_buf.clear();
+                    }
+                } else if line_buf.len() < 1024 {
+                    line_buf.push(byte);
+                }
+            }
+
+            let now = Instant::now();
+            if now.duration_since(last_heartbeat).as_secs() >= 1 {
+                on_progress(tracker.heartbeat(now));
+                last_heartbeat = now;
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    if let Some(Some(h)) = stderr_handle {
+        let _ = h.join();
+    }
+
+    if status.success() {
+        on_progress(ProgressSnapshot {
+            percent: Some(100.0),
+            speed_bps: None,
+            eta_secs: Some(0),
+            elapsed_secs: tracker.heartbeat(Instant::now()).elapsed_secs,
+            stage: "Done".into(),
+        });
+        return Ok(());
+    }
+
+    let code = status.code().unwrap_or(-1);
+    let stderr_tail = last_stderr.lock().map(|g| g.clone()).unwrap_or_default();
+    let message = if !stderr_tail.is_empty() {
+        stderr_tail
+    } else if !last_error_line.is_empty() {
+        last_error_line
+    } else {
+        format!("{} exited with code {code}", manager.display_label())
+    };
+    // WinGet error -1978335189 (0x8A15002B): update exists in source but does not apply
+    // to this system's architecture, Windows version, or installer requirements.
+    if manager == PackageManager::Winget
+        && (code == -1_978_335_189
+            || message
+                .to_ascii_lowercase()
+                .contains("does not apply to your system"))
+    {
+        return Err(ParcelError::UpdateNotApplicable(
+            "Newer version does not apply to your system or requirements.".into(),
+        ));
+    }
+    // WinGet error -1978335107 (0x8A15007D): user-scope package cannot be modified from
+    // an elevated Administrator context — caller should retry unelevated.
+    if manager == PackageManager::Winget
+        && (code == -1_978_335_107
+            || message
+                .to_ascii_lowercase()
+                .contains("not permitted from an administrator context"))
+    {
+        return Err(ParcelError::RequiresUserScope(
+            "This package is installed in the user scope.".into(),
+        ));
+    }
+    Err(ParcelError::ProcessFailed { code, message })
+}
+
+/// Parameters describing a single package operation to dispatch.
+pub struct PackageCommand<'a> {
+    pub manager: PackageManager,
+    pub kind: TaskKind,
+    pub package_id: &'a str,
+    pub silent: bool,
+    pub allow_uac_prompt: bool,
+}
+
+/// Dispatch a package operation:
+/// - **Scoop** always runs unelevated directly in the UI process.
+/// - **WinGet** & **Chocolatey** reuse the single persistent elevated helper when authorized.
+pub fn execute_package_smart(
+    cmd: PackageCommand<'_>,
+    elevated: &ElevatedSession,
+    cancel: Arc<AtomicBool>,
+    on_pid: &mut dyn FnMut(u32),
+    on_progress: &mut dyn FnMut(ProgressSnapshot),
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ParcelError::Cancelled);
+    }
+
+    if cmd.manager.runs_unelevated() {
+        return execute_package_local(
+            cmd.manager,
+            cmd.kind,
+            cmd.package_id,
+            cmd.silent,
+            Some(&cancel),
+            on_pid,
+            on_progress,
+        );
+    }
+
+    // If helper is already authorized (single UAC prompt done once!), run through it.
+    // If WinGet reports a user-scope package (-1978335107), retry seamlessly unelevated.
+    if elevated.is_authorized() && !crate::elevation::is_process_elevated() {
+        on_progress(ProgressSnapshot::initial("Starting (admin session)…"));
+        match elevated.run_package(
+            cmd.manager,
+            cmd.kind,
+            cmd.package_id,
+            cmd.silent,
+            on_pid,
+            on_progress,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cmd.manager == PackageManager::Winget
+                    && err.to_string().contains("Requires user scope:") =>
+            {
+                logger::info(&format!(
+                    "Retrying user-scope WinGet {} {} unelevated",
+                    cmd.kind.verb(),
+                    cmd.package_id
+                ));
+                on_progress(ProgressSnapshot::initial("Retrying in user scope…"));
+                return execute_package_local(
+                    cmd.manager,
+                    cmd.kind,
+                    cmd.package_id,
+                    cmd.silent,
+                    Some(&cancel),
+                    on_pid,
+                    on_progress,
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    // If this manager usually needs admin and we're allowed to prompt once, authorize now.
+    if cmd.manager.usually_needs_admin()
+        && cmd.allow_uac_prompt
+        && !crate::elevation::is_process_elevated()
+    {
+        on_progress(ProgressSnapshot::initial("Waiting for one-time permission…"));
+        match elevated.ensure_authorized() {
+            Ok(()) => {
+                match elevated.run_package(
+                    cmd.manager,
+                    cmd.kind,
+                    cmd.package_id,
+                    cmd.silent,
+                    on_pid,
+                    on_progress,
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if cmd.manager == PackageManager::Winget
+                            && err.to_string().contains("Requires user scope:") =>
+                    {
+                        logger::info(&format!(
+                            "Retrying user-scope WinGet {} {} unelevated",
+                            cmd.kind.verb(),
+                            cmd.package_id
+                        ));
+                        on_progress(ProgressSnapshot::initial("Retrying in user scope…"));
+                        return execute_package_local(
+                            cmd.manager,
+                            cmd.kind,
+                            cmd.package_id,
+                            cmd.silent,
+                            Some(&cancel),
+                            on_pid,
+                            on_progress,
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) => {
+                logger::warn(&format!("Elevation not obtained for {}: {err}", cmd.package_id));
+                // For WinGet, user-scope packages can still succeed without elevation.
+                if cmd.manager == PackageManager::Chocolatey {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    execute_package_local(
+        cmd.manager,
+        cmd.kind,
+        cmd.package_id,
+        cmd.silent,
+        Some(&cancel),
+        on_pid,
+        on_progress,
+    )
+}
+
+/// Install a missing package manager from its official, hard-coded source (no user interpolation).
+pub fn install_package_manager(manager: PackageManager) -> Result<()> {
+    logger::info(&format!("Installing package manager {}", manager.display_label()));
+    match manager {
+        PackageManager::Winget => {
+            // Open official Microsoft Store App Installer page (signed Microsoft source).
+            let _ = Command::new("explorer.exe")
+                .arg("ms-windows-store://pdp/?ProductId=9NBLGGH4NNS1")
+                .spawn()?;
+            Ok(())
+        }
+        PackageManager::Scoop => {
+            let status = hidden_command("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                     Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force; \
+                     Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression",
+                ])
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(ParcelError::ProcessFailed {
+                    code: status.code().unwrap_or(-1),
+                    message: "Scoop installer failed. Check your connection and try again.".into(),
+                })
+            }
+        }
+        PackageManager::Chocolatey => {
+            #[cfg(target_os = "windows")]
+            {
+                use std::ffi::OsStr;
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::UI::Shell::ShellExecuteW;
+                use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+                let verb: Vec<u16> = OsStr::new("runas")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let exe: Vec<u16> = OsStr::new("powershell.exe")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let script = "-NoProfile -ExecutionPolicy Bypass -Command \"[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))\"";
+                let params: Vec<u16> = OsStr::new(script)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let rc = unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        verb.as_ptr(),
+                        exe.as_ptr(),
+                        params.as_ptr(),
+                        std::ptr::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if (rc as isize) <= 32 {
+                    return Err(ParcelError::ElevationDeclined);
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err(ParcelError::ManagerUnavailable {
+                    manager: manager.display_label(),
+                })
+            }
+        }
+    }
+}
+
+/// Metadata fetched from Chocolatey's public OData API (download count, size, and icon file).
+#[derive(Debug, Clone)]
+pub struct PackageMeta {
+    pub canonical_key: String,
+    pub package_id: String,
+    pub downloads: Option<u64>,
+    pub size_bytes: Option<u64>,
+    pub icon_path: Option<PathBuf>,
+}
+
+/// Return `%LOCALAPPDATA%\allgetgpui\icons`.
+#[must_use]
+pub fn icons_cache_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|dir| dir.join("allgetgpui").join("icons"))
+}
+
+/// Fetch real download counts AND real icon files in **parallel** (up to 6 at a time)
+/// using Windows built-in `curl.exe`.
+///
+/// Strictly validates package IDs with `is_safe_package_id`, requires `https://` icon URLs,
+/// caps downloaded icon size at 256 KiB, and only keeps PNG/ICO/JPG/WEBP raster files.
+#[must_use]
+pub fn fetch_package_metadata_parallel(targets: &[(String, String)]) -> Vec<PackageMeta> {
+    let mut results = Vec::new();
+    let cache_dir = icons_cache_dir();
+    if let Some(dir) = &cache_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    for chunk in targets.iter().take(18).collect::<Vec<_>>().chunks(6) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(canonical_key, id)| {
+                    let key = canonical_key.clone();
+                    let pkg_id = id.clone();
+                    let dir = cache_dir.clone();
+                    scope.spawn(move || fetch_one_metadata(key, pkg_id, dir))
+                })
+                .collect();
+
+            for h in handles {
+                if let Ok(Some(meta)) = h.join() {
+                    results.push(meta);
+                }
+            }
+        });
+    }
+
+    results
+}
+
+fn fetch_one_metadata(
+    canonical_key: String,
+    package_id: String,
+    cache_dir: Option<PathBuf>,
+) -> Option<PackageMeta> {
+    if !is_safe_package_id(&package_id) {
+        return None;
+    }
+    let lower_id = package_id.to_ascii_lowercase();
+    let url = format!(
+        "https://community.chocolatey.org/api/v2/FindPackagesById()?id='{lower_id}'"
+    );
+    let output = hidden_command("curl.exe")
+        .args(["-s", "-L", "--max-time", "5", &url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        logger::warn(&format!("Metadata fetch failed for {lower_id}"));
+        return None;
+    }
+    let body = String::from_utf8_lossy(&output.stdout);
+    let downloads = parse_odata_download_count(&body);
+    let size_bytes = parse_odata_tag(&body, "PackageSize")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&b| b > 0);
+    let icon_url = parse_odata_tag(&body, "IconUrl")
+        .filter(|u| u.starts_with("https://") && !u.to_ascii_lowercase().ends_with(".svg"));
+
+    let icon_path = match (icon_url, cache_dir) {
+        (Some(url), Some(dir)) => download_and_cache_icon(&dir, &canonical_key, url),
+        _ => None,
+    };
+
+    if downloads.is_none() && size_bytes.is_none() && icon_path.is_none() {
+        return None;
+    }
+    Some(PackageMeta {
+        canonical_key,
+        package_id: lower_id,
+        downloads,
+        size_bytes,
+        icon_path,
+    })
+}
+
+fn download_and_cache_icon(dir: &std::path::Path, canonical_key: &str, url: &str) -> Option<PathBuf> {
+    const MAX_ICON_BYTES: usize = 256 * 1024;
+    if canonical_key.is_empty()
+        || !canonical_key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+
+    // Reuse cached icon immediately if already on disk.
+    for ext in ["png", "ico", "jpg", "webp"] {
+        let existing = dir.join(format!("{canonical_key}.{ext}"));
+        if existing.is_file() {
+            return Some(existing);
+        }
+    }
+
+    let output = hidden_command("curl.exe")
+        .args([
+            "-s",
+            "-L",
+            "--max-time",
+            "5",
+            "--max-filesize",
+            "262144",
+            url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.len() < 16 || output.stdout.len() > MAX_ICON_BYTES {
+        return None;
+    }
+
+    let bytes = &output.stdout;
+    let ext = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        "ico"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        return None;
+    };
+
+    let dest = dir.join(format!("{canonical_key}.{ext}"));
+    let tmp = dir.join(format!("{canonical_key}.{ext}.tmp"));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
+        Some(dest)
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        None
+    }
+}
+
+fn parse_odata_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<d:{tag}");
+    let close = format!("</d:{tag}>");
+    // Prefer the last entry in FindPackagesById() (newest version) when multiple exist.
+    let start = xml.rfind(&open)?;
+    let after_open = xml[start..].find('>')? + start + 1;
+    let end = xml[after_open..].find(&close)? + after_open;
+    let val = xml[after_open..end].trim();
+    (!val.is_empty()).then_some(val)
+}
+
+fn parse_odata_download_count(xml: &str) -> Option<u64> {
+    parse_odata_tag(xml, "DownloadCount")?.parse::<u64>().ok()
+}
+
+/// Search each available manager independently and invoke `on_chunk` as soon as each returns.
+///
+/// This makes search feel dramatically faster: WinGet results render in ~1s without waiting
+/// for slower managers like Chocolatey.
+pub fn search_all_streaming(
+    query: &str,
+    availability: &ManagerAvailability,
+    mut on_chunk: impl FnMut(Vec<PackageVariant>) + Send,
+) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return;
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<PackageVariant>>();
+    std::thread::scope(|scope| {
+        if let Some(exe) = availability.winget_path.as_deref() {
+            let tx_w = tx.clone();
+            scope.spawn(move || {
+                if let Ok(raw) = run_capture(
+                    exe,
+                    &[
+                        "search",
+                        trimmed,
+                        "--accept-source-agreements",
+                        "--disable-interactivity",
+                    ],
+                ) {
+                    let _ = tx_w.send(parse_winget_search(&raw));
+                }
+            });
+        }
+        if let Some(exe) = availability.scoop_path.as_deref() {
+            let tx_s = tx.clone();
+            scope.spawn(move || {
+                if let Ok(raw) = run_capture(exe, &["search", trimmed]) {
+                    let _ = tx_s.send(parse_scoop_search(&raw));
+                }
+            });
+        }
+        if let Some(exe) = availability.choco_path.as_deref() {
+            let tx_c = tx.clone();
+            scope.spawn(move || {
+                if let Ok(raw) = run_capture(exe, &["search", trimmed, "--limit-output"]) {
+                    let _ = tx_c.send(parse_choco_search(&raw));
+                }
+            });
+        }
+        drop(tx);
+
+        while let Ok(chunk) = rx.recv() {
+            if !chunk.is_empty() {
+                on_chunk(chunk);
+            }
+        }
+    });
+}

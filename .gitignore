@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+*.swp
+*.swo
+.vscode/
+.idea/
