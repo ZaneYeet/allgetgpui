@@ -2,7 +2,9 @@
 
 > **Disclaimer: 100% vibecoded.** Built entirely through AI-assisted coding sessions as a fast, lightweight experiment. Use at your own risk, review code before running elevated, and expect rough edges.
 
-A faster, simpler, ultra-low-RAM alternative to **UniGetUI** built natively in **Rust** with **GPUI** (`gpui-kit`). Zero Electron, zero WebView2, zero Chromium, zero Tokio — just a single snappy Windows executable that unifies **Winget**, **Scoop (portable)**, and **Chocolatey**.
+A faster, simpler, ultra-low-RAM alternative to **[UniGetUI](https://github.com/marticliment/UniGetUI)** built natively in **Rust** with **GPUI** (`gpui-kit`). Zero Electron, zero WebView2, zero Chromium, zero Tokio — just a single snappy Windows executable that unifies **Winget**, **Scoop (portable)**, and **Chocolatey**.
+
+> Inspired by [UniGetUI](https://github.com/marticliment/UniGetUI) by Martí Climent.
 
 ---
 
