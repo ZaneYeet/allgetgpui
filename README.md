@@ -54,39 +54,19 @@ A faster, simpler, ultra-low-RAM alternative to **[UniGetUI](https://github.com/
 
 ## Screenshots
 
-> Add real captures to `docs/screenshots/` to populate all pages and states below.
-
 ### Pages
 
-| Updates (pending updates) | Discover (search results + metadata) |
+| Updates | Discover (search results + metadata) |
 | --- | --- |
 | ![Updates page](docs/screenshots/updates.png) | ![Discover page](docs/screenshots/discover.png) |
 
-| Installed apps | Activity (parallel queue & progress) |
+| Installed apps | Activity (errors, copy & skipped auto-updates) |
 | --- | --- |
 | ![Installed page](docs/screenshots/installed.png) | ![Activity page](docs/screenshots/activity.png) |
 
-| Settings | Light theme |
+| Settings | Title bar — `Processes (N)` dropdown |
 | --- | --- |
-| ![Settings page](docs/screenshots/settings.png) | ![Light theme](docs/screenshots/light-theme.png) |
-
-### States & Overlays
-
-| Updates — Empty (`No updates available`) | Updates — Ghost skeleton loading |
-| --- | --- |
-| ![No updates available](docs/screenshots/updates-empty.png) | ![Updates loading skeleton](docs/screenshots/updates-loading.png) |
-
-| Updates — Metered network prompt | Discover — Empty / Quick search |
-| --- | --- |
-| ![Metered network prompt](docs/screenshots/updates-metered.png) | ![Discover empty](docs/screenshots/discover-empty.png) |
-
-| Activity — Error with one-click Copy | Title bar — `Processes (N)` dropdown |
-| --- | --- |
-| ![Activity error state](docs/screenshots/activity-error.png) | ![Processes dropdown](docs/screenshots/processes-dropdown.png) |
-
-| System tray menu (cardboard box icon) |
-| --- |
-| ![System tray menu](docs/screenshots/tray-menu.png) |
+| ![Settings page](docs/screenshots/settings.png) | ![Processes dropdown](docs/screenshots/processes-dropdown.png) |
 
 ---
 
