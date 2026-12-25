@@ -20,7 +20,7 @@ A faster, simpler, ultra-low-RAM alternative to **[UniGetUI](https://github.com/
 
 - **Strict least-privilege elevation (ask once):** The GPUI interface stays unprivileged. Only explicit installs/updates/uninstalls invoke a same-binary elevated helper over a secured Named Pipe (`PIPE_REJECT_REMOTE_CLIENTS`, DACL restricted to `SYSTEM`, `Administrators`, and the caller's exact user SID + Medium Mandatory Label).
 - **Never grants admin rights to updated apps:** `reopen_closed_instances` and `open_log_file` hard-block spawning if the calling process is elevated, so updated apps never inherit Administrator privileges from `allgetgpui`.
-- **Zero shell injection & strict input validation:** Every subprocess passes arguments directly via `Command::arg` / `Command::args` (never interpolating package IDs or versions into `cmd /c` or `powershell -Command`). Strict allowlist validators guard package IDs, version strings, and source names.
+- **Zero shell injection & strict input validation:** Every subprocess passes arguments directly via `Command::arg` / `Command::args` (never interpolating package IDs or versions into `cmd /c` or `powershell -Command`), with a strict allowlist validator (`is_safe_package_id`) guarding package IDs.
 - **No hash/signature bypasses:** Never passes `--ignore-security-hash` or `--ignore-checksums`.
 - **Verified installer integrity:** The custom `allgetgpui-installer.exe` embeds the compressed binary and verifies PE header + **SHA-256** integrity before replacing the target executable.
 - **Trust indicators & pre-install safety warnings:**

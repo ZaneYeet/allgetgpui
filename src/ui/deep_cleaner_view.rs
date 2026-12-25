@@ -296,21 +296,17 @@ pub fn render_deep_cleaner_view(
                                             .children(items.into_iter().enumerate().map(
                                                 |(row_ix, (item_ix, item))| {
                                                     let conf_tag = match item.confidence {
-                                                        LeftoverConfidence::Safe => {
-                                                            Tag::success().small().child("Safe")
-                                                        }
-                                                        LeftoverConfidence::Check => {
-                                                            Tag::warning()
-                                                                .outline()
-                                                                .small()
-                                                                .child("Check")
-                                                        }
-                                                        LeftoverConfidence::Caution => {
-                                                            Tag::danger()
-                                                                .outline()
-                                                                .small()
-                                                                .child("Caution")
-                                                        }
+                                                        LeftoverConfidence::Safe => Tag::success()
+                                                            .small()
+                                                            .child(item.confidence.label()),
+                                                        LeftoverConfidence::Check => Tag::warning()
+                                                            .outline()
+                                                            .small()
+                                                            .child(item.confidence.label()),
+                                                        LeftoverConfidence::Caution => Tag::danger()
+                                                            .outline()
+                                                            .small()
+                                                            .child(item.confidence.label()),
                                                     };
                                                     let kind_label = match item.kind {
                                                         LeftoverKind::Folder => "Folder",

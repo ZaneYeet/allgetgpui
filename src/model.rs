@@ -316,28 +316,6 @@ pub fn is_safe_package_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '/' | '@'))
 }
 
-/// Strict allowlist validator for version strings passed to backend CLIs.
-#[must_use]
-pub fn is_safe_version_string(ver: &str) -> bool {
-    !ver.is_empty()
-        && ver.len() <= 64
-        && !ver.starts_with('-')
-        && ver
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+' | '_'))
-}
-
-/// Strict allowlist validator for package source names.
-#[must_use]
-pub fn is_safe_source_name(src: &str) -> bool {
-    !src.is_empty()
-        && src.len() <= 40
-        && !src.starts_with('-')
-        && src
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

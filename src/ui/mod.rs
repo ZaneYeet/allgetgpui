@@ -148,8 +148,6 @@ pub struct DeferredUpdate {
 pub struct UninstalledEntry {
     pub name: String,
     pub id: String,
-    /// Explicitly off by default; user opts in per uninstalled app.
-    pub deep_clean_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1255,28 +1253,6 @@ impl ParcelApp {
         }
     }
 
-    pub fn toggle_uninstalled_deep_clean(
-        &mut self,
-        ix: usize,
-        checked: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(entry) = self.recently_uninstalled.get_mut(ix) {
-            entry.deep_clean_enabled = checked;
-            cx.notify();
-        }
-    }
-
-    pub fn scan_selected_uninstalled(&mut self, cx: &mut Context<Self>) {
-        let targets: Vec<(String, String)> = self
-            .recently_uninstalled
-            .iter()
-            .filter(|e| e.deep_clean_enabled)
-            .map(|e| (e.name.clone(), e.id.clone()))
-            .collect();
-        self.trigger_leftover_scan(targets, cx);
-    }
-
     pub fn scan_manual_deep_clean(&mut self, cx: &mut Context<Self>) {
         let name = self.deep_clean_input.read(cx).value().trim().to_string();
         if name.len() < 3 {
@@ -1941,7 +1917,6 @@ impl ParcelApp {
                                                     state.recently_uninstalled.push(UninstalledEntry {
                                                         name: name_str.clone(),
                                                         id: id_str.clone(),
-                                                        deep_clean_enabled: false,
                                                     });
                                                     // Queue automatic background leftover scan for the uninstalled app
                                                     state.deep_clean_pending.push((name_str, id_str));
