@@ -37,9 +37,9 @@ use crate::cache;
 use crate::dedup::deduplicate_search_results;
 use crate::elevation::ElevatedSession;
 use crate::engine::{
-    PackageCommand, detect_managers, execute_package_smart, fetch_package_metadata_parallel,
-    icons_cache_dir, install_package_manager, is_package_open_in_foreground,
-    scan_installed_and_updates, search_all_streaming,
+    PackageCommand, detect_managers, execute_package_smart, extract_local_app_icons,
+    fetch_package_metadata_parallel, icons_cache_dir, install_package_manager,
+    is_package_open_in_foreground, scan_installed_and_updates, search_all_streaming,
 };
 use crate::logger;
 use crate::memory::working_set_mb;
@@ -854,6 +854,37 @@ impl ParcelApp {
                 })
                 .detach();
                 spawn_metadata_fetch(state, icon_targets, cx);
+                // Extract real icons already on this PC for installed apps (zero network cost).
+                let local_targets: Vec<(String, String)> = state
+                    .installed
+                    .iter()
+                    .filter(|i| !state.app_icons.contains_key(i.canonical_key.as_ref()))
+                    .map(|i| {
+                        (
+                            i.canonical_key.as_ref().to_string(),
+                            i.name.as_ref().to_string(),
+                        )
+                    })
+                    .collect();
+                if !local_targets.is_empty() {
+                    cx.spawn(async move |this, cx| {
+                        let extracted = cx
+                            .background_spawn(async move {
+                                extract_local_app_icons(&local_targets)
+                            })
+                            .await;
+                        if extracted.is_empty() {
+                            return;
+                        }
+                        let _ = this.update(cx, |state, cx| {
+                            for (key, path) in extracted {
+                                state.app_icons.insert(key, path);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
                 cx.notify();
             });
         })

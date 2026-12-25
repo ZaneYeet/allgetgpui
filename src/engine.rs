@@ -1073,6 +1073,127 @@ pub fn fetch_package_metadata_parallel(targets: &[(String, String)]) -> Vec<Pack
     results
 }
 
+/// Extract real Windows icons already installed on this PC (from Uninstall registry
+/// `DisplayIcon` entries) into `%LOCALAPPDATA%\allgetgpui\icons\<canonical_key>.png`.
+///
+/// Runs cleanly via a single static PowerShell script (zero user input interpolated)
+/// and skips any app whose icon is already cached on disk.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn extract_local_app_icons(
+    targets: &[(String, String)],
+) -> Vec<(String, PathBuf)> {
+    let Some(cache_dir) = icons_cache_dir() else {
+        return Vec::new();
+    };
+    let _ = std::fs::create_dir_all(&cache_dir);
+
+    let todo: Vec<(String, String)> = targets
+        .iter()
+        .filter(|(key, _)| {
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && !["png", "ico", "jpg", "webp"]
+                    .iter()
+                    .any(|ext| cache_dir.join(format!("{key}.{ext}")).is_file())
+        })
+        .cloned()
+        .collect();
+    if todo.is_empty() {
+        return Vec::new();
+    }
+
+    // Static script that dumps `DisplayName|DisplayIcon` from all Uninstall registry roots.
+    const SCRIPT: &str = "\
+$ErrorActionPreference='SilentlyContinue';\
+$roots=@('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*');\
+Get-ItemProperty $roots | Where-Object { $_.DisplayName -and $_.DisplayIcon } | ForEach-Object { \"$($_.DisplayName)|$($_.DisplayIcon)\" }";
+
+    let Ok(output) = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    let mut icon_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some((disp, raw_icon)) = line.split_once('|') {
+            let clean_path = raw_icon
+                .trim()
+                .trim_matches('"')
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            if !clean_path.is_empty() && PathBuf::from(clean_path).is_file() {
+                let key = crate::dedup::canonical_app_key(disp, disp);
+                icon_map.entry(key.as_ref().to_string()).or_insert_with(|| clean_path.to_string());
+            }
+        }
+    }
+
+    let mut batch: Vec<(String, String, PathBuf)> = Vec::new();
+    for (key, _name) in todo {
+        if let Some(src_path) = icon_map.get(&key) {
+            let dest = cache_dir.join(format!("{key}.png"));
+            batch.push((key, src_path.clone(), dest));
+        }
+    }
+    if batch.is_empty() {
+        return Vec::new();
+    }
+
+    // Pass `(src, dest)` pairs via a temp UTF-8 list file so zero paths are interpolated
+    // into PowerShell code.
+    let list_path = cache_dir.join("_extract_list.txt");
+    let list_content: String = batch
+        .iter()
+        .map(|(_, src, dest)| format!("{src}|{}\n", dest.display()))
+        .collect();
+    if std::fs::write(&list_path, list_content).is_err() {
+        return Vec::new();
+    }
+
+    const EXTRACT_SCRIPT: &str = "\
+$ErrorActionPreference='SilentlyContinue';\
+Add-Type -AssemblyName System.Drawing;\
+$list=$env:ALLGETGPUI_ICON_LIST;\
+Get-Content -LiteralPath $list -Encoding UTF8 | ForEach-Object {\
+  $p=$_ -split '\\|',2;\
+  if($p.Count -eq 2 -and (Test-Path -LiteralPath $p[0])){\
+    $ic=[System.Drawing.Icon]::ExtractAssociatedIcon($p[0]);\
+    if($null -ne $ic){$bm=$ic.ToBitmap();$bm.Save($p[1],[System.Drawing.Imaging.ImageFormat]::Png);$bm.Dispose();$ic.Dispose()}\
+  }\
+}";
+
+    let _ = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", EXTRACT_SCRIPT])
+        .env("ALLGETGPUI_ICON_LIST", &list_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::fs::remove_file(&list_path);
+
+    batch
+        .into_iter()
+        .filter_map(|(key, _, dest)| dest.is_file().then_some((key, dest)))
+        .collect()
+}
+
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub fn extract_local_app_icons(_targets: &[(String, String)]) -> Vec<(String, PathBuf)> {
+    Vec::new()
+}
+
 fn fetch_one_metadata(
     canonical_key: String,
     package_id: String,

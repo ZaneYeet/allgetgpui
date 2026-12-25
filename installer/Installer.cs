@@ -13,13 +13,13 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("allgetgpui Installer")]
 [assembly: AssemblyDescription("Custom installer for allgetgpui — fast Rust + GPUI Windows package manager")]
 [assembly: AssemblyProduct("allgetgpui")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyFileVersion("0.3.0.0")]
 
 internal static class Program
 {
     private const string AppName = "allgetgpui";
-    private const string AppVersion = "0.1.0";
+    private const string AppVersion = "0.3.0";
     private const string ExeName = "allgetgpui.exe";
     private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\allgetgpui";
@@ -90,8 +90,16 @@ internal static class Program
         if (onProgress != null) onProgress(80, "Writing uninstall helper...");
         WriteUninstallScript(installDir, targetExe, uninstallCmd);
 
-        if (onProgress != null) onProgress(95, "Registering application...");
+        if (onProgress != null) onProgress(90, "Registering application and Start Menu shortcut...");
         RegisterUninstallEntry(installDir, targetExe, uninstallCmd);
+        // Always ensure a Start Menu shortcut exists immediately on install so Windows
+        // Search / Start Menu recognizes the app even if the user closes Setup with X.
+        string startMenuLnk = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
+            "Programs",
+            AppName + ".lnk"
+        );
+        CreateShortcut(startMenuLnk, targetExe, installDir);
 
         if (onProgress != null) onProgress(100, "Installed successfully!");
     }
