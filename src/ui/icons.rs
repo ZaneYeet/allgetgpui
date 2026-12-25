@@ -39,16 +39,195 @@ const TRUSTED_PUBLISHERS: &[&str] = &[
     "postgresql.",
     "docker.",
     "canonical.",
+    "meta.",
+    "whatsapp.",
+    "telegram.",
+    "apple.",
+    "slacktechnologies.",
+    "zoom.",
+    "notion.",
+    "figma.",
+    "obsidian.",
+    "epicgames.",
+    "nvidia.",
+    "amd.",
+    "intel.",
+    "realix.",
+    "autohotkey.",
+    "yt-dlp.",
+    "handbrake.",
+    "bitwarden.",
+    "proton.",
+    "agilebits.",
+    "sumatrapdf.",
+    "voidtools.",
+    "sublimetext.",
+    "postman.",
+    "insomnia.",
+    "tailscale.",
+    "cloudflare.",
+    "hashicorp.",
+    "go.",
+    "golang.",
+    "oracle.",
+    "eclipseadoptium.",
+    "audacity.",
+    "gimp.",
+    "inkscape.",
+    "krita.",
+    "qbit",
+    "winrar.",
+    // AI, dev tools & modern productivity publishers
+    "anthropic.",
+    "openai.",
+    "perplexity.",
+    "anysphere.",
+    "cursor.",
+    "zedindustries.",
+    "vercel.",
+    "supabase.",
+    "linear.",
+    "raycast.",
+    "warp.",
+    "arcbrowser.",
+    "thebrowsercompany.",
+    "ollama.",
+    "lmstudio.",
+    "huggingface.",
+    "signal.",
+    "netflix.",
+    "twitch.",
+    "dropbox.",
+    "slack.",
+    "logitech.",
+    "razer.",
+    "steelseries.",
+    "corsair.",
+    "elgato.",
+    "asus.",
+    "lenovo.",
+    "hp.",
+    "dell.",
+    "samsung.",
+    "unity.",
+    "unrealengine.",
+    "godotengine.",
+    "kicad.",
+    "freecad.",
+    "darktable.",
+    "ffmpeg.",
+    "gyan.",
+    "btbn.",
+    "chocolatey.",
 ];
 
-/// Return true if a package ID belongs to a widely recognized official publisher.
+/// Well-known official Microsoft Store package IDs (lowercase).
+const TRUSTED_STORE_IDS: &[&str] = &[
+    "9nksqgp7f2nh", // WhatsApp
+    "9nt1r1c2hh7j", // ChatGPT (OpenAI)
+    "9nblggh4nns1", // App Installer (WinGet)
+    "9mz95kl8mr0l", // Snipping Tool
+    "9n0dx20hk701", // Windows Terminal
+    "9p1j8s7ccwwt", // Clipchamp
+    "9ncbcszsjrsb", // Spotify (Store)
+    "9pfhdd62mxs1", // Apple Music
+    "9p8l4v5r7s90", // Netflix
+    "9wzdnrfj3tjv", // Discord (Store)
+    "9nzvdkpmr9rd", // Firefox (Store)
+    "xp9khm4bk9fz7q", // Visual Studio Code (Store)
+    "xpffh613w8v6lv", // WhatsApp Beta / Store alias
+    "xp99vr1bpsbqj2", // Epic Games Store
+    "xpdc2rh70k22mn", // Discord (Store alt)
+    "xp89dcgq3k6vld", // PowerToys
+];
+
+/// Threshold below which a non-official package triggers a low-download caution prompt.
+pub const LOW_DOWNLOADS_THRESHOLD: u64 = 10_000;
+
+/// Safety/trust classification for a search result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppTrustStatus {
+    Verified,
+    LowTrust,
+    Suspicious,
+}
+
+/// Check if a package name or ID contains suspicious/risky keywords.
+#[must_use]
+pub fn has_suspicious_keywords(name: &str, id: &str) -> bool {
+    const RISKY: &[&str] = &[
+        "crack",
+        "keygen",
+        "patcher",
+        "activator",
+        "kms",
+        "warez",
+        "nulled",
+        "cheat",
+        "aimbot",
+        "injector",
+        "exploit",
+        "trojan",
+        "malware",
+        "miner",
+        "cryptojack",
+        "bypass",
+        "spoof",
+        "stealer",
+        "rat ",
+        "tokengrabber",
+    ];
+    let n = name.to_ascii_lowercase();
+    let i = id.to_ascii_lowercase();
+    RISKY.iter().any(|k| n.contains(k) || i.contains(k))
+}
+
+/// Classify a package for warning badges and install confirmation prompts.
+#[must_use]
+pub fn assess_app_trust(
+    manager: PackageManager,
+    name: &str,
+    id: &str,
+    downloads: Option<u64>,
+) -> AppTrustStatus {
+    if has_suspicious_keywords(name, id) {
+        return AppTrustStatus::Suspicious;
+    }
+    if is_trusted_publisher(manager, id) {
+        return AppTrustStatus::Verified;
+    }
+    if let Some(count) = downloads {
+        if count >= LOW_DOWNLOADS_THRESHOLD {
+            return AppTrustStatus::Verified;
+        }
+        return AppTrustStatus::LowTrust;
+    }
+    AppTrustStatus::LowTrust
+}
+
+/// Return `true` when `id` matches Microsoft Store's official product ID format
+/// (12-char alphanumeric starting with `9`, or 14-char starting with `XP`).
+#[must_use]
+pub fn is_ms_store_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if !bytes.iter().all(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    let lower = id.to_ascii_lowercase();
+    (lower.len() == 12 && lower.starts_with('9'))
+        || (lower.len() == 14 && lower.starts_with("xp"))
+}
+
+/// Return true if a package ID belongs to a widely recognized official publisher or Store app.
 #[must_use]
 pub fn is_trusted_publisher(manager: PackageManager, id: &str) -> bool {
     if manager != PackageManager::Winget {
         return false;
     }
     let lower = id.to_ascii_lowercase();
-    TRUSTED_PUBLISHERS.iter().any(|prefix| lower.starts_with(prefix))
+    TRUSTED_STORE_IDS.contains(&lower.as_str())
+        || is_ms_store_id(&lower)
+        || TRUSTED_PUBLISHERS.iter().any(|prefix| lower.starts_with(prefix))
 }
 
 /// Format a raw download count concisely (`111.8 M Downloads`, `4.2 M Downloads`, `812 K Downloads`).
@@ -158,22 +337,41 @@ pub fn render_app_icon(
 
 /// Trust & download indicator pills shown next to app names.
 ///
-/// Always displays **both** `Official` and `X.X M Downloads` when both are available.
+/// Always displays **both** `Official` and `X.X M Downloads` when both are available,
+/// guarantees official apps are **never** marked `Unverified`, hides meaningless `0 Downloads`
+/// pills, and avoids flashing `Unverified` while metadata is still loading.
 pub fn render_trust_badges(
     manager: PackageManager,
+    name: &str,
     id: &str,
     downloads: Option<u64>,
+    is_loading_meta: bool,
 ) -> Vec<Tag> {
-    let mut badges = Vec::with_capacity(2);
-    if is_trusted_publisher(manager, id) {
+    let mut badges = Vec::with_capacity(3);
+    let official = is_trusted_publisher(manager, id);
+    if official {
         badges.push(Tag::success().outline().small().child("Official"));
     }
-    if let Some(count) = downloads {
+    if let Some(count) = downloads
+        && count > 0
+    {
         badges.push(
             Tag::secondary()
                 .small()
                 .child(format_downloads(count)),
         );
+    }
+    if official {
+        return badges;
+    }
+    match assess_app_trust(manager, name, id, downloads) {
+        AppTrustStatus::Suspicious => {
+            badges.push(Tag::danger().small().child("Caution"));
+        }
+        AppTrustStatus::LowTrust if !is_loading_meta => {
+            badges.push(Tag::warning().outline().small().child("Unverified"));
+        }
+        _ => {}
     }
     badges
 }

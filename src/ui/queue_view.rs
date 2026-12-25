@@ -74,17 +74,37 @@ pub fn render_queue_view(
                                 )),
                         ),
                 )
-                .when(has_terminal, |this| {
-                    this.child(
-                        Button::new("clear-history")
-                            .outline()
-                            .small()
-                            .label("Clear finished")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.clear_finished_tasks(cx);
-                            })),
-                    )
-                }),
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .when(active_count > 0 || app.queue_paused, |this| {
+                            this.child(
+                                Button::new("toggle-queue-pause")
+                                    .outline()
+                                    .small()
+                                    .label(if app.queue_paused {
+                                        "Resume queue"
+                                    } else {
+                                        "Pause queue"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_queue_paused(cx);
+                                    })),
+                            )
+                        })
+                        .when(has_terminal, |this| {
+                            this.child(
+                                Button::new("clear-history")
+                                    .outline()
+                                    .small()
+                                    .label("Clear finished")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_finished_tasks(cx);
+                                    })),
+                            )
+                        }),
+                ),
         )
         .child(
             div()
@@ -299,35 +319,103 @@ fn render_task_row(
                     .child(SharedString::from(msg.as_ref().to_string())),
             ),
             TaskStatus::Failed(msg) => {
-                let err_text = msg.as_ref().to_string();
-                let copy_text = err_text.clone();
+                let raw_text = msg.as_ref().to_string();
+                let friendly = crate::error::friendly_error_summary(&raw_text, &task.package_id);
+                let copy_text = raw_text.clone();
+                let show_logs = app.expanded_log_tasks.contains(&task_id);
+                let retry_kind = task.kind;
+                let retry_mgr = task.manager;
+                let retry_id = task.package_id.clone();
+                let retry_name = task.package_name.clone();
+                let retry_ver = task.version.clone();
                 this.child(
-                    h_flex()
+                    v_flex()
                         .w_full()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
+                        .gap_1p5()
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(danger)
-                                .child(SharedString::from(err_text)),
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(danger)
+                                        .child(SharedString::from(friendly)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "retry-task:{task_id}"
+                                            )))
+                                            .outline()
+                                            .xsmall()
+                                            .label("Retry")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.enqueue_task(
+                                                    retry_kind,
+                                                    retry_mgr,
+                                                    retry_id.clone(),
+                                                    retry_name.clone(),
+                                                    retry_ver.clone(),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "logs-err:{task_id}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if show_logs {
+                                                "Hide logs"
+                                            } else {
+                                                "Show logs"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_task_logs(task_id, cx);
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "copy-err:{task_id}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(LucideIcon::Copy).xsmall())
+                                            .label("Copy")
+                                            .tooltip("Copy raw error log")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui_kit::ClipboardItem::new_string(
+                                                        copy_text.clone(),
+                                                    ),
+                                                );
+                                            }),
+                                        ),
+                                ),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!("copy-err:{task_id}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(LucideIcon::Copy).xsmall())
-                                .label("Copy")
-                                .tooltip("Copy error message")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                        copy_text.clone(),
-                                    ));
-                                }),
-                        ),
+                        .when(show_logs, |v| {
+                            v.child(
+                                div()
+                                    .w_full()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(cx.theme().muted.opacity(0.6))
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(SharedString::from(raw_text)),
+                            )
+                        }),
                 )
             }
             _ => this,

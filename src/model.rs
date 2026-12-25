@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -254,7 +255,17 @@ pub enum ThemePreference {
     System,
 }
 
-/// Persistent user preferences saved in `%APPDATA%\Parcel\settings.json`.
+/// Per-package update policy persisted in settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePolicy {
+    #[default]
+    AutoUpdate,
+    PinVersion,
+    IgnoreThisUpdate,
+}
+
+/// Persistent user preferences saved in `%APPDATA%\allgetgpui\settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -266,6 +277,11 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     pub pre_elevate_on_action: bool,
     pub close_to_tray: bool,
+    pub restore_point_before_bulk_update: bool,
+    /// Map of `"<manager>:<id>"` -> policy.
+    pub package_policies: HashMap<String, UpdatePolicy>,
+    /// Pinned/ignored versions keyed by `"<manager>:<id>"` -> version string.
+    pub ignored_versions: HashMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -279,6 +295,9 @@ impl Default for AppSettings {
             theme: ThemePreference::Dark,
             pre_elevate_on_action: true,
             close_to_tray: true,
+            restore_point_before_bulk_update: false,
+            package_policies: HashMap::new(),
+            ignored_versions: HashMap::new(),
         }
     }
 }
@@ -295,6 +314,28 @@ pub fn is_safe_package_id(id: &str) -> bool {
         && id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '/' | '@'))
+}
+
+/// Strict allowlist validator for version strings passed to backend CLIs.
+#[must_use]
+pub fn is_safe_version_string(ver: &str) -> bool {
+    !ver.is_empty()
+        && ver.len() <= 64
+        && !ver.starts_with('-')
+        && ver
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+' | '_'))
+}
+
+/// Strict allowlist validator for package source names.
+#[must_use]
+pub fn is_safe_source_name(src: &str) -> bool {
+    !src.is_empty()
+        && src.len() <= 40
+        && !src.starts_with('-')
+        && src
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
 }
 
 #[cfg(test)]

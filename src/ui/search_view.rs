@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -9,7 +9,10 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
@@ -17,7 +20,10 @@ use gpui_kit::{
 };
 
 use crate::model::{GroupedPackage, PackageManager, TaskKind, TaskStatus};
-use crate::ui::icons::{format_size, render_app_icon, render_trust_badges};
+use crate::ui::icons::{
+    AppTrustStatus, assess_app_trust, format_downloads, format_size, render_app_icon,
+    render_trust_badges,
+};
 use crate::ui::skeletons::render_package_skeleton_rows;
 use crate::ui::ParcelApp;
 
@@ -273,7 +279,17 @@ fn render_search_row(
                 .find(|v| v.manager == PackageManager::Chocolatey)
                 .and_then(|v| app.download_counts.get(&v.id.to_ascii_lowercase()).copied())
         });
-    let trust_badges = render_trust_badges(active_manager, &active_id, choco_downloads);
+    let has_meta = app.download_counts.contains_key(group.canonical_key.as_ref())
+        || app.app_icons.contains_key(group.canonical_key.as_ref());
+    let row_loading_meta = app.meta_inflight > 0 && !has_meta;
+    let trust_status = assess_app_trust(active_manager, &active_name, &active_id, choco_downloads);
+    let trust_badges = render_trust_badges(
+        active_manager,
+        &active_name,
+        &active_id,
+        choco_downloads,
+        row_loading_meta,
+    );
     let row_id = ElementId::from(SharedString::from(format!("search-row:{}", group.canonical_key)));
 
     h_flex()
@@ -312,6 +328,9 @@ fn render_search_row(
                                 .truncate()
                                 .child(SharedString::from(group.display_name.as_ref().to_string())),
                         )
+                        .when(row_loading_meta, |h| {
+                            h.child(Spinner::new().xsmall())
+                        })
                         .children(trust_badges),
                 )
                 .child(
@@ -480,11 +499,11 @@ fn render_search_row(
                                             );
                                         }),
                                 )
-                                .child(render_install_btn(active_manager, active_id, active_name, active_version, "Retry", cx)),
+                                .child(render_install_btn(active_manager, active_id, active_name, active_version, trust_status, choco_downloads, "Retry", cx)),
                         )
                     }
                     TaskStatus::Cancelled => this.child(
-                        render_install_btn(active_manager, active_id, active_name, active_version, "Retry", cx),
+                        render_install_btn(active_manager, active_id, active_name, active_version, trust_status, choco_downloads, "Retry", cx),
                     ),
                 }
             } else if already_installed {
@@ -497,37 +516,98 @@ fn render_search_row(
                         .label("Installed"),
                 )
             } else {
-                this.child(render_install_btn(active_manager, active_id, active_name, active_version, "Install", cx))
+                this.child(render_install_btn(active_manager, active_id, active_name, active_version, trust_status, choco_downloads, "Install", cx))
             }
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_install_btn(
     manager: PackageManager,
     id: Arc<str>,
     name: Arc<str>,
     version: Arc<str>,
+    trust_status: AppTrustStatus,
+    downloads: Option<u64>,
     label: &'static str,
     cx: &mut Context<ParcelApp>,
 ) -> Button {
     let btn_id = SharedString::from(format!("install:{}:{id}", manager.as_str()));
+    let weak = cx.entity().downgrade();
     Button::new(btn_id)
         .primary()
         .small()
         .label(label)
         .icon(Icon::new(LucideIcon::Download).xsmall())
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.enqueue_task(
-                TaskKind::Install,
-                manager,
-                id.clone(),
-                name.clone(),
-                Some(version.clone()),
-                false,
-                window,
-                cx,
-            );
-        }))
+        .on_click(move |_, window, cx| {
+            if trust_status == AppTrustStatus::Verified {
+                let _ = weak.update(cx, |this, cx| {
+                    this.enqueue_task(
+                        TaskKind::Install,
+                        manager,
+                        id.clone(),
+                        name.clone(),
+                        Some(version.clone()),
+                        false,
+                        window,
+                        cx,
+                    );
+                });
+                return;
+            }
+
+            let title = if trust_status == AppTrustStatus::Suspicious {
+                format!("Warning: suspicious package “{name}”")
+            } else {
+                format!("Verify “{name}” before installing?")
+            };
+            let dl_note = match downloads {
+                Some(count) => format!("It only has {}.", format_downloads(count)),
+                None => "It has no verified download count yet.".to_string(),
+            };
+            let desc = if trust_status == AppTrustStatus::Suspicious {
+                format!(
+                    "“{id}” matched risky keywords and does not have an Official badge. {dl_note} Verify the publisher and make sure Windows Defender or your antivirus scans any downloaded file before installing."
+                )
+            } else {
+                format!(
+                    "“{id}” ({}) does not have an Official badge. {dl_note} Check the package ID and consider scanning with Windows Defender or your antivirus if you don't recognize the publisher.",
+                    manager.display_label()
+                )
+            };
+
+            let weak_ok = weak.clone();
+            let id_ok = id.clone();
+            let name_ok = name.clone();
+            let ver_ok = version.clone();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let weak_inner = weak_ok.clone();
+                let id_inner = id_ok.clone();
+                let name_inner = name_ok.clone();
+                let ver_inner = ver_ok.clone();
+                alert
+                    .title(title.clone())
+                    .description(desc.clone())
+                    .confirm()
+                    .ok_text("Install anyway")
+                    .ok_variant(ButtonVariant::Danger)
+                    .on_ok(move |_, window, cx| {
+                        let _ = weak_inner.update(cx, |this, cx| {
+                            this.enqueue_task(
+                                TaskKind::Install,
+                                manager,
+                                id_inner.clone(),
+                                name_inner.clone(),
+                                Some(ver_inner.clone()),
+                                false,
+                                window,
+                                cx,
+                            );
+                        });
+                        true
+                    })
+            });
+        })
 }
 
 pub fn source_tag(manager: PackageManager) -> Tag {

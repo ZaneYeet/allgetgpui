@@ -17,6 +17,7 @@ mod single_instance;
 mod theme;
 mod tray;
 mod ui;
+mod uninstaller;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, Size, WindowBounds, WindowOptions, px};

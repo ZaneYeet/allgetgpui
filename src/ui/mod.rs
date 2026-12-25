@@ -1,4 +1,5 @@
-mod icons;
+mod deep_cleaner_view;
+pub mod icons;
 mod installed_view;
 mod queue_view;
 mod search_view;
@@ -6,7 +7,7 @@ mod settings_view;
 mod skeletons;
 mod updates_view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -37,19 +38,23 @@ use crate::dedup::deduplicate_search_results;
 use crate::elevation::ElevatedSession;
 use crate::engine::{
     PackageCommand, detect_managers, execute_package_smart, fetch_package_metadata_parallel,
-    icons_cache_dir, install_package_manager, scan_installed_and_updates, search_all_streaming,
+    icons_cache_dir, install_package_manager, is_package_open_in_foreground,
+    scan_installed_and_updates, search_all_streaming,
 };
 use crate::logger;
 use crate::memory::working_set_mb;
 use crate::model::{
     AppSettings, GroupedPackage, InstalledApp, ManagerAvailability, PackageManager,
-    PackageVariant, TaskItem, TaskKind, TaskStatus, ThemePreference, UpdateItem,
+    PackageVariant, TaskItem, TaskKind, TaskStatus, ThemePreference, UpdateItem, UpdatePolicy,
 };
 use crate::network::{NetworkCost, NetworkSpeedMonitor, detect_network_cost};
 use crate::progress::ProgressSnapshot;
 use crate::settings::{load_settings, save_settings};
 use crate::theme::apply_theme;
 use crate::tray::{self, TrayCommand};
+use crate::uninstaller::{
+    InstalledCategoryFilter, LeftoverItem, delete_leftovers, scan_leftovers,
+};
 
 const CARDBOARD_BOX_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
   <path d="M3 8.5L12 13L21 8.5V17.5L12 22L3 17.5V8.5Z" fill="#C99662" stroke="#7A4F28" stroke-width="1.4" stroke-linejoin="round"/>
@@ -129,11 +134,30 @@ const MAX_TASK_HISTORY: usize = 50;
 
 type UpdateTarget = (PackageManager, Arc<str>, Arc<str>, Arc<str>);
 
+#[derive(Debug, Clone)]
+pub struct DeferredUpdate {
+    pub manager: PackageManager,
+    pub package_id: Arc<str>,
+    pub package_name: Arc<str>,
+    pub version: Arc<str>,
+    /// Timestamp when the app was first observed closed; updates after 2 minutes.
+    pub closed_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UninstalledEntry {
+    pub name: String,
+    pub id: String,
+    /// Explicitly off by default; user opts in per uninstalled app.
+    pub deep_clean_enabled: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSection {
     Discover,
     Updates,
     Installed,
+    DeepCleaner,
     Activity,
     Settings,
 }
@@ -177,7 +201,17 @@ pub struct ParcelApp {
     pub installed_filter_input: Entity<InputState>,
     pub installed_filter_text: String,
     pub installed_source_filter: Option<PackageManager>,
+    pub installed_category_filter: InstalledCategoryFilter,
+    pub installed_unmanaged_only: bool,
+    pub installed_selected: HashSet<(PackageManager, Arc<str>)>,
+    pub deep_clean_after_uninstall: bool,
+    pub deep_clean_pending: Vec<(String, String)>,
+    pub deep_clean_input: Entity<InputState>,
+    pub recently_uninstalled: Vec<UninstalledEntry>,
+    pub leftover_items: Vec<LeftoverItem>,
+    pub is_scanning_leftovers: bool,
     pub updates: Vec<UpdateItem>,
+    pub deferred_updates: Vec<DeferredUpdate>,
     pub skipped_updates: Vec<cache::SkippedUpdate>,
     pub is_scanning_updates: bool,
     pub metered_updates_pending: bool,
@@ -188,6 +222,8 @@ pub struct ParcelApp {
 
     // Parallel execution queue
     pub tasks: Vec<TaskItem>,
+    pub queue_paused: bool,
+    pub expanded_log_tasks: HashSet<u64>,
     next_task_id: u64,
     cancel_flags: HashMap<u64, Arc<AtomicBool>>,
     worker_tx: Sender<WorkerEvent>,
@@ -201,6 +237,7 @@ pub struct ParcelApp {
 
     // Lifetime guards
     _auto_update_task: Task<()>,
+    _deferred_update_task: Task<()>,
     _ram_task: Task<()>,
     _net_speed_task: Task<()>,
     _tray_task: Task<()>,
@@ -218,12 +255,23 @@ impl ParcelApp {
         let installed_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter installed apps…")
         });
+        let deep_clean_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Type an already-uninstalled app name (e.g. Playnite, Discord)…")
+        });
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.trigger_search(window, cx);
             }
         });
+
+        let deep_clean_sub =
+            cx.subscribe_in(&deep_clean_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.scan_manual_deep_clean(cx);
+                }
+            });
 
         let filter_sub =
             cx.subscribe_in(&installed_filter_input, window, |this, state, event, _, cx| {
@@ -333,6 +381,90 @@ impl ParcelApp {
             }
         });
 
+        // Deferred update watcher: checks every 20s only when deferred items exist (0% CPU idle).
+        // Automatically updates an app once it has been closed for at least 2 minutes.
+        let _deferred_update_task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(20))
+                .await;
+
+            let ids: Vec<(PackageManager, Arc<str>, Arc<str>, Arc<str>)> = this
+                .read_with(cx, |state, _| {
+                    state
+                        .deferred_updates
+                        .iter()
+                        .map(|d| {
+                            (
+                                d.manager,
+                                d.package_id.clone(),
+                                d.package_name.clone(),
+                                d.version.clone(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty() {
+                continue;
+            }
+
+            let open_states: Vec<(Arc<str>, bool)> = cx
+                .background_spawn(async move {
+                    ids.into_iter()
+                        .map(|(_, id, _, _)| {
+                            let open = is_package_open_in_foreground(&id);
+                            (id, open)
+                        })
+                        .collect()
+                })
+                .await;
+
+            let alive = this
+                .update(cx, |state, cx| {
+                    let now = Instant::now();
+                    let mut ready: Vec<DeferredUpdate> = Vec::new();
+                    state.deferred_updates.retain_mut(|d| {
+                        let is_open = open_states
+                            .iter()
+                            .find(|(id, _)| id == &d.package_id)
+                            .is_some_and(|(_, open)| *open);
+                        if is_open {
+                            d.closed_at = None;
+                            true
+                        } else {
+                            let closed_since = *d.closed_at.get_or_insert(now);
+                            if now.duration_since(closed_since) >= Duration::from_secs(120) {
+                                ready.push(d.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                    });
+                    for item in ready {
+                        logger::info(&format!(
+                            "Deferred update ready (closed >= 2m): {}",
+                            item.package_id
+                        ));
+                        state.enqueue_task_inner(
+                            TaskKind::Update,
+                            item.manager,
+                            item.package_id,
+                            item.package_name,
+                            Some(item.version),
+                            true,
+                            false,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        });
+
         // Background auto-update scheduler: checks shortly after launch (15s) — retrying
         // quickly if the initial scan is still running — then sleeps for the configured interval.
         let _auto_update_task = cx.spawn_in(window, async move |this, cx| {
@@ -421,7 +553,17 @@ impl ParcelApp {
             installed_filter_input,
             installed_filter_text: String::new(),
             installed_source_filter: None,
+            installed_category_filter: InstalledCategoryFilter::All,
+            installed_unmanaged_only: false,
+            installed_selected: HashSet::new(),
+            deep_clean_after_uninstall: false,
+            deep_clean_pending: Vec::new(),
+            deep_clean_input,
+            recently_uninstalled: Vec::new(),
+            leftover_items: Vec::new(),
+            is_scanning_leftovers: false,
             updates: cached_updates,
+            deferred_updates: Vec::new(),
             skipped_updates: cached_skipped,
             is_scanning_updates: false,
             metered_updates_pending: false,
@@ -430,6 +572,8 @@ impl ParcelApp {
             last_scan_at: None,
             scan_revision: 0,
             tasks: Vec::new(),
+            queue_paused: false,
+            expanded_log_tasks: HashSet::new(),
             next_task_id: 1,
             cancel_flags: HashMap::new(),
             worker_tx,
@@ -439,10 +583,11 @@ impl ParcelApp {
             net_speed_bps: 0.0,
             autostart_enabled: is_autostart_enabled(),
             _auto_update_task,
+            _deferred_update_task,
             _ram_task,
             _net_speed_task,
             _tray_task,
-            _subscriptions: vec![search_sub, filter_sub],
+            _subscriptions: vec![search_sub, filter_sub, deep_clean_sub],
         };
 
         // Detect package managers off the UI thread, then immediately kick off first update scan.
@@ -731,12 +876,22 @@ impl ParcelApp {
             })
         });
         new_updates.retain(|u| {
-            !cache::is_skipped_update(
+            if cache::is_skipped_update(
                 &self.skipped_updates,
                 u.manager,
                 u.id.as_ref(),
                 u.available_version.as_ref(),
-            )
+            ) {
+                return false;
+            }
+            let pkey = format!("{}:{}", u.manager.as_str(), u.id);
+            match self.settings.package_policies.get(&pkey).copied() {
+                Some(UpdatePolicy::IgnoreThisUpdate) => {
+                    self.settings.ignored_versions.get(&pkey).map(String::as_str)
+                        != Some(u.available_version.as_ref())
+                }
+                _ => true,
+            }
         });
     }
 
@@ -801,7 +956,14 @@ impl ParcelApp {
             .updates
             .iter()
             .filter(|u| {
-                u.manager.runs_unelevated() || authorized || u.manager == PackageManager::Winget
+                let pkey = format!("{}:{}", u.manager.as_str(), u.id);
+                let policy = self.settings.package_policies.get(&pkey).copied();
+                !matches!(
+                    policy,
+                    Some(UpdatePolicy::PinVersion | UpdatePolicy::IgnoreThisUpdate)
+                ) && (u.manager.runs_unelevated()
+                    || authorized
+                    || u.manager == PackageManager::Winget)
             })
             .map(|u| {
                 (
@@ -968,6 +1130,410 @@ impl ParcelApp {
         cx.notify();
     }
 
+    pub fn toggle_installed_selected(
+        &mut self,
+        manager: PackageManager,
+        id: Arc<str>,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if checked {
+            self.installed_selected.insert((manager, id));
+        } else {
+            self.installed_selected.remove(&(manager, id));
+        }
+        cx.notify();
+    }
+
+    pub fn set_installed_selected_batch(
+        &mut self,
+        items: Vec<(PackageManager, Arc<str>)>,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if checked {
+            for key in items {
+                self.installed_selected.insert(key);
+            }
+        } else {
+            for key in items {
+                self.installed_selected.remove(&key);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn uninstall_selected_installed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keys: Vec<(PackageManager, Arc<str>)> =
+            self.installed_selected.drain().collect();
+        let targets: Vec<(PackageManager, Arc<str>, Arc<str>)> = keys
+            .into_iter()
+            .filter_map(|(mgr, id)| {
+                self.installed
+                    .iter()
+                    .find(|a| a.manager == mgr && a.id == id)
+                    .map(|a| (a.manager, a.id.clone(), a.name.clone()))
+            })
+            .collect();
+        for (mgr, id, name) in targets {
+            if self.deep_clean_after_uninstall {
+                self.deep_clean_pending
+                    .push((name.as_ref().to_string(), id.as_ref().to_string()));
+            }
+            self.enqueue_task(
+                TaskKind::Uninstall,
+                mgr,
+                id,
+                name,
+                None,
+                false,
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_leftover_scan(
+        &mut self,
+        targets: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        self.is_scanning_leftovers = true;
+        self.leftover_items.clear();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move { scan_leftovers(&targets) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.is_scanning_leftovers = false;
+                state.leftover_items = found;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_leftover_selected(&mut self, ix: usize, checked: bool, cx: &mut Context<Self>) {
+        if let Some(item) = self.leftover_items.get_mut(ix) {
+            item.selected = checked;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_leftover_group(&mut self, app_name: &str, checked: bool, cx: &mut Context<Self>) {
+        for item in &mut self.leftover_items {
+            if item.app_name == app_name {
+                item.selected = checked;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn auto_scan_uninstalled_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.is_scanning_leftovers || self.recently_uninstalled.is_empty() {
+            return;
+        }
+        let targets: Vec<(String, String)> = self
+            .recently_uninstalled
+            .iter()
+            .filter(|e| {
+                !self
+                    .leftover_items
+                    .iter()
+                    .any(|item| item.app_name == e.name)
+            })
+            .map(|e| (e.name.clone(), e.id.clone()))
+            .collect();
+        if !targets.is_empty() {
+            self.trigger_leftover_scan(targets, cx);
+        }
+    }
+
+    pub fn toggle_uninstalled_deep_clean(
+        &mut self,
+        ix: usize,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.recently_uninstalled.get_mut(ix) {
+            entry.deep_clean_enabled = checked;
+            cx.notify();
+        }
+    }
+
+    pub fn scan_selected_uninstalled(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(String, String)> = self
+            .recently_uninstalled
+            .iter()
+            .filter(|e| e.deep_clean_enabled)
+            .map(|e| (e.name.clone(), e.id.clone()))
+            .collect();
+        self.trigger_leftover_scan(targets, cx);
+    }
+
+    pub fn scan_manual_deep_clean(&mut self, cx: &mut Context<Self>) {
+        let name = self.deep_clean_input.read(cx).value().trim().to_string();
+        if name.len() < 3 {
+            return;
+        }
+        self.trigger_leftover_scan(vec![(name.clone(), name)], cx);
+    }
+
+    pub fn dismiss_leftovers(&mut self, cx: &mut Context<Self>) {
+        self.leftover_items.clear();
+        self.is_scanning_leftovers = false;
+        cx.notify();
+    }
+
+    pub fn delete_selected_leftovers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = std::mem::take(&mut self.leftover_items);
+        cx.spawn_in(window, async move |this, cx| {
+            let (removed, errors) = cx
+                .background_spawn(async move { delete_leftovers(&items) })
+                .await;
+            let _ = this.update_in(cx, |_, window, cx| {
+                if errors.is_empty() {
+                    window.push_notification(
+                        Notification::success("Deep clean complete")
+                            .message(format!(
+                                "Removed {removed} leftover item{}.",
+                                if removed == 1 { "" } else { "s" }
+                            )),
+                        cx,
+                    );
+                } else {
+                    window.push_notification(
+                        Notification::warning("Deep clean finished with notes")
+                            .message(format!(
+                                "Removed {removed}; {} could not be removed (first: {}).",
+                                errors.len(),
+                                errors[0]
+                            )),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn export_installed_manifest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = dirs::data_local_dir().map(|d| d.join("allgetgpui")) else {
+            return;
+        };
+        let path = dir.join("installed_manifest.json");
+        let entries: Vec<serde_json::Value> = self
+            .installed
+            .iter()
+            .filter(|a| crate::uninstaller::is_package_manager_managed(a))
+            .map(|a| {
+                serde_json::json!({
+                    "manager": a.manager,
+                    "id": a.id.as_ref(),
+                    "name": a.name.as_ref(),
+                    "version": a.version.as_ref(),
+                })
+            })
+            .collect();
+        let count = entries.len();
+        let res = std::fs::create_dir_all(&dir)
+            .and_then(|()| {
+                let bytes = serde_json::to_vec_pretty(&serde_json::json!({ "packages": entries }))
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                std::fs::write(&path, bytes)
+            });
+        match res {
+            Ok(()) => {
+                window.push_notification(
+                    Notification::success(format!("Exported {count} apps"))
+                        .message(format!("Saved to {}", path.display())),
+                    cx,
+                );
+            }
+            Err(err) => {
+                window.push_notification(
+                    Notification::error("Export failed").message(err.to_string()),
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub fn import_installed_manifest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = dirs::data_local_dir().map(|d| d.join("allgetgpui").join("installed_manifest.json")) else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            window.push_notification(
+                Notification::warning("No manifest found")
+                    .message(format!("Export first to create {}", path.display())),
+                cx,
+            );
+            return;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            window.push_notification(
+                Notification::error("Invalid manifest JSON").message("Could not parse installed_manifest.json"),
+                cx,
+            );
+            return;
+        };
+        let Some(arr) = val.get("packages").and_then(|v| v.as_array()) else {
+            return;
+        };
+        let mut queued = 0usize;
+        for item in arr {
+            let Some(id_str) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !crate::model::is_safe_package_id(id_str) {
+                continue;
+            }
+            let Ok(manager) = serde_json::from_value::<PackageManager>(
+                item.get("manager").cloned().unwrap_or(serde_json::Value::Null),
+            ) else {
+                continue;
+            };
+            let name_str = item.get("name").and_then(|v| v.as_str()).unwrap_or(id_str);
+            let id_arc: Arc<str> = Arc::from(id_str);
+            if !self.is_installed(manager, &id_arc) {
+                self.enqueue_task(
+                    TaskKind::Install,
+                    manager,
+                    id_arc,
+                    Arc::from(name_str),
+                    None,
+                    false,
+                    window,
+                    cx,
+                );
+                queued += 1;
+            }
+        }
+        window.push_notification(
+            Notification::success(format!("Import complete: {queued} queued"))
+                .message("Missing packages from installed_manifest.json were queued in Activity."),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Check if an app is currently open in the foreground before updating.
+    ///
+    /// If open, prompts the user to choose **Update now** (closes & reopens it) or
+    /// **Update later** (auto-updates 2 minutes after the user closes the app).
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_update_with_prompt(
+        &mut self,
+        manager: PackageManager,
+        package_id: Arc<str>,
+        package_name: Arc<str>,
+        version: Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id_check = package_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let is_open = cx
+                .background_spawn(async move { is_package_open_in_foreground(&id_check) })
+                .await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                if !is_open {
+                    state.enqueue_task(
+                        TaskKind::Update,
+                        manager,
+                        package_id.clone(),
+                        package_name.clone(),
+                        Some(version.clone()),
+                        false,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+
+                let title = format!("“{package_name}” is currently open");
+                let desc = format!(
+                    "Updating now will close “{package_name}” and reopen it when finished. Choose Update later to automatically update 2 minutes after you close it."
+                );
+                let weak_ok = cx.entity().downgrade();
+                let weak_later = cx.entity().downgrade();
+                let id_now = package_id.clone();
+                let name_now = package_name.clone();
+                let ver_now = version.clone();
+                let id_later = package_id.clone();
+                let name_later = package_name.clone();
+                let ver_later = version.clone();
+
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let w1 = weak_ok.clone();
+                    let id1 = id_now.clone();
+                    let n1 = name_now.clone();
+                    let v1 = ver_now.clone();
+                    let w2 = weak_later.clone();
+                    let id2 = id_later.clone();
+                    let n2 = name_later.clone();
+                    let v2 = ver_later.clone();
+                    alert
+                        .title(title.clone())
+                        .description(desc.clone())
+                        .confirm()
+                        .ok_text("Update now")
+                        .cancel_text("Update later")
+                        .on_ok(move |_, window, cx| {
+                            let _ = w1.update(cx, |this, cx| {
+                                this.enqueue_task(
+                                    TaskKind::Update,
+                                    manager,
+                                    id1.clone(),
+                                    n1.clone(),
+                                    Some(v1.clone()),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            });
+                            true
+                        })
+                        .on_cancel(move |_, window, cx| {
+                            let _ = w2.update(cx, |this, cx| {
+                                if !this
+                                    .deferred_updates
+                                    .iter()
+                                    .any(|d| d.manager == manager && d.package_id == id2)
+                                {
+                                    this.deferred_updates.push(DeferredUpdate {
+                                        manager,
+                                        package_id: id2.clone(),
+                                        package_name: n2.clone(),
+                                        version: v2.clone(),
+                                        closed_at: None,
+                                    });
+                                }
+                                window.push_notification(
+                                    Notification::info(format!("Deferred update for {n2}"))
+                                        .message(
+                                            "Will update automatically 2 minutes after you close the app.",
+                                        ),
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
+    }
+
     pub fn update_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let items: Vec<UpdateTarget> = self
             .updates
@@ -1080,6 +1646,10 @@ impl ParcelApp {
     }
 
     pub fn open_log_file(&self) {
+        if crate::elevation::is_process_elevated() {
+            logger::warn("Refusing to launch notepad.exe while elevated");
+            return;
+        }
         if let Some(path) = logger::log_path() {
             let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
         }
@@ -1152,7 +1722,66 @@ impl ParcelApp {
         cx.notify();
     }
 
+    pub fn set_package_policy(
+        &mut self,
+        manager: PackageManager,
+        id: &Arc<str>,
+        version: &Arc<str>,
+        policy: Option<UpdatePolicy>,
+        cx: &mut Context<Self>,
+    ) {
+        let pkey = format!("{}:{}", manager.as_str(), id);
+        match policy {
+            Some(UpdatePolicy::IgnoreThisUpdate) => {
+                self.settings
+                    .package_policies
+                    .insert(pkey.clone(), UpdatePolicy::IgnoreThisUpdate);
+                self.settings
+                    .ignored_versions
+                    .insert(pkey, version.as_ref().to_string());
+                self.updates.retain(|u| !(u.manager == manager && &u.id == id));
+            }
+            Some(p) => {
+                self.settings.package_policies.insert(pkey.clone(), p);
+                self.settings.ignored_versions.remove(&pkey);
+            }
+            None => {
+                self.settings.package_policies.remove(&pkey);
+                self.settings.ignored_versions.remove(&pkey);
+            }
+        }
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub fn package_policy_for(&self, manager: PackageManager, id: &str) -> UpdatePolicy {
+        let pkey = format!("{}:{}", manager.as_str(), id);
+        self.settings
+            .package_policies
+            .get(&pkey)
+            .copied()
+            .unwrap_or(UpdatePolicy::AutoUpdate)
+    }
+
+    pub fn toggle_queue_paused(&mut self, cx: &mut Context<Self>) {
+        self.queue_paused = !self.queue_paused;
+        if !self.queue_paused {
+            self.pump_queue(self.settings.pre_elevate_on_action, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_task_logs(&mut self, task_id: u64, cx: &mut Context<Self>) {
+        if !self.expanded_log_tasks.remove(&task_id) {
+            self.expanded_log_tasks.insert(task_id);
+        }
+        cx.notify();
+    }
+
     fn pump_queue(&mut self, allow_uac_prompt: bool, cx: &mut Context<Self>) {
+        if self.queue_paused {
+            return;
+        }
         let running = self
             .tasks
             .iter()
@@ -1298,8 +1927,25 @@ impl ParcelApp {
                                             }
                                             if item.kind == TaskKind::Uninstall {
                                                 let pkg_id = item.package_id.clone();
+                                                let pkg_name = item.package_name.clone();
                                                 let mgr = item.manager;
                                                 state.installed.retain(|i| !(i.id == pkg_id && i.manager == mgr));
+                                                state.installed_selected.remove(&(mgr, pkg_id.clone()));
+                                                if !state
+                                                    .recently_uninstalled
+                                                    .iter()
+                                                    .any(|e| e.id == pkg_id.as_ref())
+                                                {
+                                                    let name_str = pkg_name.as_ref().to_string();
+                                                    let id_str = pkg_id.as_ref().to_string();
+                                                    state.recently_uninstalled.push(UninstalledEntry {
+                                                        name: name_str.clone(),
+                                                        id: id_str.clone(),
+                                                        deep_clean_enabled: false,
+                                                    });
+                                                    // Queue automatic background leftover scan for the uninstalled app
+                                                    state.deep_clean_pending.push((name_str, id_str));
+                                                }
                                                 cache::save_cache(&state.installed, &state.updates, &state.skipped_updates);
                                             }
                                         }
@@ -1308,12 +1954,20 @@ impl ParcelApp {
                                                 item.status = TaskStatus::Cancelled;
                                             } else if msg.contains("Update skipped:")
                                                 || msg.contains("-1978335189")
+                                                || msg.contains("-1978335145")
                                                 || msg
                                                     .to_ascii_lowercase()
                                                     .contains("does not apply to your system")
+                                                || msg
+                                                    .to_ascii_lowercase()
+                                                    .contains("portable package as it has been modified")
                                             {
                                                 let pkg_id = item.package_id.clone();
                                                 let mgr = item.manager;
+                                                let is_modified_portable = msg.contains("-1978335145")
+                                                    || msg
+                                                        .to_ascii_lowercase()
+                                                        .contains("portable package as it has been modified");
                                                 let skipped_ver = item
                                                     .version
                                                     .as_ref()
@@ -1327,7 +1981,11 @@ impl ParcelApp {
                                                     })
                                                     .unwrap_or_default();
                                                 item.status = TaskStatus::Skipped(Arc::from(
-                                                    "Newer version doesn't apply to your system.",
+                                                    if is_modified_portable {
+                                                        "Modified portable package — skipped to prevent auto-update loop."
+                                                    } else {
+                                                        "Newer version doesn't apply to your system."
+                                                    },
                                                 ));
                                                 state.skipped_updates.retain(|s| {
                                                     !(s.manager == mgr && s.id == pkg_id.as_ref())
@@ -1371,6 +2029,10 @@ impl ParcelApp {
                         state.active_poll_task = None;
                         if any_finished_ok {
                             state.trigger_scan(cx);
+                        }
+                        if !state.deep_clean_pending.is_empty() {
+                            let pending = std::mem::take(&mut state.deep_clean_pending);
+                            state.trigger_leftover_scan(pending, cx);
                         }
                     }
                     still_active
@@ -1501,6 +2163,13 @@ impl ParcelApp {
                         cx,
                     ))
                     .child(self.nav_item(
+                        ActiveSection::DeepCleaner,
+                        "Deep Cleaner",
+                        LucideIcon::Trash,
+                        self.leftover_items.len(),
+                        cx,
+                    ))
+                    .child(self.nav_item(
                         ActiveSection::Activity,
                         "Activity",
                         LucideIcon::Activity,
@@ -1586,6 +2255,9 @@ impl ParcelApp {
             .hover(move |el| if selected { el } else { el.bg(hover_bg) })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.section = section;
+                if section == ActiveSection::DeepCleaner {
+                    this.auto_scan_uninstalled_if_needed(cx);
+                }
                 cx.notify();
             }))
             .child(
@@ -1769,6 +2441,72 @@ impl Render for ParcelApp {
                             .gap_1p5()
                             .items_center()
                             .pr_2()
+                            // Quick command palette menu (navigation, Update all, Export/Import)
+                            .child({
+                                let weak_cmd = cx.entity().downgrade();
+                                Button::new("titlebar-commands-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(LucideIcon::Search).xsmall())
+                                    .label("Commands")
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let w_disc = weak_cmd.clone();
+                                        let w_upd = weak_cmd.clone();
+                                        let w_inst = weak_cmd.clone();
+                                        let w_act = weak_cmd.clone();
+                                        let w_set = weak_cmd.clone();
+                                        let w_chk = weak_cmd.clone();
+                                        let w_all = weak_cmd.clone();
+                                        let w_exp = weak_cmd.clone();
+                                        let w_imp = weak_cmd.clone();
+                                        menu.label("Quick actions")
+                                            .item(
+                                                PopupMenuItem::new("Check for updates")
+                                                    .icon(Icon::new(LucideIcon::RefreshCw).xsmall())
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = w_chk.update(cx, |this, cx| {
+                                                            this.section = ActiveSection::Updates;
+                                                            this.trigger_scan(cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Update all pending apps")
+                                                    .icon(Icon::new(LucideIcon::Zap).xsmall())
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = w_all.update(cx, |this, cx| {
+                                                            this.section = ActiveSection::Updates;
+                                                            this.update_all(window, cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .separator()
+                                            .label("Navigate")
+                                            .item(PopupMenuItem::new("Discover").on_click(move |_, _, cx| {
+                                                let _ = w_disc.update(cx, |t, cx| { t.section = ActiveSection::Discover; cx.notify(); });
+                                            }))
+                                            .item(PopupMenuItem::new("Updates").on_click(move |_, _, cx| {
+                                                let _ = w_upd.update(cx, |t, cx| { t.section = ActiveSection::Updates; cx.notify(); });
+                                            }))
+                                            .item(PopupMenuItem::new("Installed").on_click(move |_, _, cx| {
+                                                let _ = w_inst.update(cx, |t, cx| { t.section = ActiveSection::Installed; cx.notify(); });
+                                            }))
+                                            .item(PopupMenuItem::new("Activity").on_click(move |_, _, cx| {
+                                                let _ = w_act.update(cx, |t, cx| { t.section = ActiveSection::Activity; cx.notify(); });
+                                            }))
+                                            .item(PopupMenuItem::new("Settings").on_click(move |_, _, cx| {
+                                                let _ = w_set.update(cx, |t, cx| { t.section = ActiveSection::Settings; cx.notify(); });
+                                            }))
+                                            .separator()
+                                            .label("Manifest")
+                                            .item(PopupMenuItem::new("Export installed manifest").on_click(move |_, window, cx| {
+                                                let _ = w_exp.update(cx, |t, cx| { t.export_installed_manifest(window, cx); });
+                                            }))
+                                            .item(PopupMenuItem::new("Import manifest").on_click(move |_, window, cx| {
+                                                let _ = w_imp.update(cx, |t, cx| { t.import_installed_manifest(window, cx); });
+                                            }))
+                                    })
+                            })
                             // Dropdown showing EVERY process related to allgetgpui
                             .child(
                                 Button::new("titlebar-processes-btn")
@@ -1912,6 +2650,10 @@ impl Render for ParcelApp {
                                 }
                                 ActiveSection::Installed => {
                                     installed_view::render_installed_view(self, window, cx)
+                                        .into_any_element()
+                                }
+                                ActiveSection::DeepCleaner => {
+                                    deep_cleaner_view::render_deep_cleaner_view(self, window, cx)
                                         .into_any_element()
                                 }
                                 ActiveSection::Activity => {

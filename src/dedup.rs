@@ -123,19 +123,39 @@ fn edition_penalty(name_lower: &str, id_lower: &str, query_lower: &str) -> u8 {
     penalty
 }
 
-/// Rank a grouped search result so main stable apps (e.g. `Mozilla Firefox`)
-/// always appear ahead of `Firefox Developer Edition`, `Firefox Nightly`, `Firefox ESR`, etc.
-fn search_rank(group: &GroupedPackage, query_norm: &str, query_compact: &str) -> (u8, u8, u8, u8, usize) {
+/// Expand common shorthand queries so e.g. `vscode` ranks `Microsoft Visual Studio Code` #1
+/// and `whatsapp` matches the official Microsoft Store WhatsApp package.
+fn query_aliases(query_compact: &str) -> &'static [&'static str] {
+    match query_compact {
+        "vscode" | "vsc" => &["visualstudiocode", "microsoftvisualstudiocode", "xp9khm4bk9fz7q"],
+        "whatsapp" | "wa" => &["whatsapp", "9nksqgp7f2nh"],
+        "choco" => &["chocolatey"],
+        "obs" => &["obsstudio"],
+        "pwsh" => &["powershell"],
+        "gh" => &["githubcli"],
+        _ => &[],
+    }
+}
+
+/// Rank a grouped search result so main stable/official apps (e.g. `Mozilla Firefox`,
+/// `Microsoft Visual Studio Code`, `WhatsApp`) always appear ahead of dev/beta/unofficial builds.
+fn search_rank(group: &GroupedPackage, query_norm: &str, query_compact: &str) -> (u8, u8, u8, u8, u8, usize) {
     let active_id_lower = group.active().id.to_ascii_lowercase();
     let name_lower = group.display_name.to_ascii_lowercase();
     let key = group.canonical_key.as_ref();
     let id_tail = id_tail_key(&active_id_lower);
+    let aliases = query_aliases(query_compact);
 
     let penalty = edition_penalty(&name_lower, &active_id_lower, query_norm);
 
+    let matches_alias = aliases
+        .iter()
+        .any(|a| key == *a || id_tail == *a || active_id_lower == *a || name_lower.replace(' ', "") == *a);
+
     let match_tier = if query_norm.is_empty() {
         0
-    } else if name_lower == query_norm
+    } else if matches_alias
+        || name_lower == query_norm
         || key == query_compact
         || id_tail == query_compact
         || name_lower
@@ -143,7 +163,7 @@ fn search_rank(group: &GroupedPackage, query_norm: &str, query_compact: &str) ->
             .last()
             .is_some_and(|last| last == query_norm && name_lower.split_whitespace().count() <= 2)
     {
-        // Exact app name, exact ID tail (e.g. `Mozilla.Firefox`), or `Vendor App` (e.g. `Mozilla Firefox`).
+        // Exact app name, well-known alias (e.g. `vscode`), exact ID tail, or `Vendor App`.
         0
     } else if name_lower.starts_with(query_norm) || key.starts_with(query_compact) {
         1
@@ -158,11 +178,17 @@ fn search_rank(group: &GroupedPackage, query_norm: &str, query_compact: &str) ->
         4
     };
 
+    // Boost official publishers / official Microsoft Store packages ahead of community forks.
+    let not_official = u8::from(!group.variants.iter().any(|v| {
+        crate::ui::icons::is_trusted_publisher(v.manager, &v.id)
+    }));
+
     let priority = group.variants.first().map_or(9, |v| v.manager.priority());
     let source_count_rank = 3u8.saturating_sub(group.variants.len().min(3) as u8);
     (
         penalty,
         match_tier,
+        not_official,
         source_count_rank,
         priority,
         name_lower.len(),

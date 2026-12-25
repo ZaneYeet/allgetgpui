@@ -189,6 +189,18 @@ pub fn render_settings_view(
                                             cx.notify();
                                         })),
                                     cx,
+                                ))
+                                .child(setting_row(
+                                    "Restore point before bulk updates",
+                                    "Option to remember creating a Windows System Restore point before large batch upgrades.",
+                                    Switch::new("restore-point-switch")
+                                        .checked(app.settings.restore_point_before_bulk_update)
+                                        .on_change(cx.listener(|this, checked, _, cx| {
+                                            this.settings.restore_point_before_bulk_update = *checked;
+                                            this.persist_settings();
+                                            cx.notify();
+                                        })),
+                                    cx,
                                 )),
                         )
                         // Divider

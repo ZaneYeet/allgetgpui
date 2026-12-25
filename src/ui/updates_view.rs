@@ -19,7 +19,7 @@ use gpui_kit::{
     Styled as _, Window, div, rems,
 };
 
-use crate::model::{TaskKind, TaskStatus, UpdateItem};
+use crate::model::{TaskKind, TaskStatus, UpdateItem, UpdatePolicy};
 use crate::ui::icons::{format_size, render_app_icon};
 use crate::ui::search_view::source_tag;
 use crate::ui::skeletons::render_package_skeleton_rows;
@@ -303,6 +303,23 @@ fn render_update_row(
     let weak_app = cx.entity().downgrade();
 
     let matching_task = app.active_task_for(manager, &id);
+    let policy = app.package_policy_for(manager, &id);
+    let semver_badge = semver_risk_tag(&item.installed_version, &item.available_version);
+    let special_guide = crate::error::special_update_guide(&item.name, &item.id);
+    let notes_url = match manager {
+        crate::model::PackageManager::Chocolatey => {
+            format!("https://community.chocolatey.org/packages/{}", item.id)
+        }
+        crate::model::PackageManager::Scoop => {
+            format!("https://scoop.sh/#/apps?q={}", item.id)
+        }
+        crate::model::PackageManager::Winget => {
+            format!("https://winget.run/pkg/{}", item.id.replace('.', "/"))
+        }
+    };
+    let id_for_pol = id.clone();
+    let ver_for_pol = available.clone();
+    let weak_pol = cx.entity().downgrade();
     let row_id = ElementId::from(SharedString::from(format!("upd-row:{}", item.canonical_key)));
 
     h_flex()
@@ -335,21 +352,33 @@ fn render_update_row(
                 .min_w_0()
                 .gap_0p5()
                 .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(fg)
-                        .truncate()
-                        .child(SharedString::from(item.name.as_ref().to_string())),
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(fg)
+                                .truncate()
+                                .child(SharedString::from(item.name.as_ref().to_string())),
+                        )
+                        .when_some(semver_badge, |h, tag| h.child(tag))
+                        .when(policy == UpdatePolicy::PinVersion, |h| {
+                            h.child(Tag::warning().outline().small().child("Pinned"))
+                        }),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(muted_fg)
                         .truncate()
-                        .child(SharedString::from(match app.size_for(&item.canonical_key) {
-                            Some(bytes) => format!("{}  ·  {}", item.id, format_size(bytes)),
-                            None => item.id.as_ref().to_string(),
+                        .child(SharedString::from(match (app.size_for(&item.canonical_key), special_guide) {
+                            (Some(bytes), Some(guide)) => format!("{}  ·  {}  ·  {guide}", item.id, format_size(bytes)),
+                            (Some(bytes), None) => format!("{}  ·  {}", item.id, format_size(bytes)),
+                            (None, Some(guide)) => format!("{}  ·  {guide}", item.id),
+                            (None, None) => item.id.as_ref().to_string(),
                         })),
                 ),
         )
@@ -560,23 +589,126 @@ fn render_update_row(
                 }
             } else {
                 this.child(
-                    Button::new(SharedString::from(format!("upd-btn:{}:{id}", manager.as_str())))
-                        .outline()
-                        .small()
-                        .label("Update")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.enqueue_task(
-                                TaskKind::Update,
-                                manager,
-                                id.clone(),
-                                name.clone(),
-                                Some(available.clone()),
-                                false,
-                                window,
-                                cx,
-                            );
-                        })),
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new(SharedString::from(format!("upd-menu:{}:{id}", manager.as_str())))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::ChevronDown).xsmall())
+                                .tooltip("Release notes & update policy")
+                                .dropdown_menu(move |menu, _, _| {
+                                    let notes_url = notes_url.clone();
+                                    let id_pin = id_for_pol.clone();
+                                    let ver_pin = ver_for_pol.clone();
+                                    let id_ign = id_for_pol.clone();
+                                    let ver_ign = ver_for_pol.clone();
+                                    let id_clr = id_for_pol.clone();
+                                    let ver_clr = ver_for_pol.clone();
+                                    let w1 = weak_pol.clone();
+                                    let w2 = weak_pol.clone();
+                                    let w3 = weak_pol.clone();
+                                    menu.item(
+                                        PopupMenuItem::new("Open release notes / page")
+                                            .icon(Icon::new(LucideIcon::FileText).xsmall())
+                                            .on_click(move |_, _, _| {
+                                                if notes_url.starts_with("https://") {
+                                                    let _ = std::process::Command::new("explorer.exe")
+                                                        .arg(&notes_url)
+                                                        .spawn();
+                                                }
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new("Pin current version")
+                                            .checked(policy == UpdatePolicy::PinVersion)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = w1.update(cx, |this, cx| {
+                                                    this.set_package_policy(
+                                                        manager,
+                                                        &id_pin,
+                                                        &ver_pin,
+                                                        Some(UpdatePolicy::PinVersion),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Ignore this update")
+                                            .on_click(move |_, _, cx| {
+                                                let _ = w2.update(cx, |this, cx| {
+                                                    this.set_package_policy(
+                                                        manager,
+                                                        &id_ign,
+                                                        &ver_ign,
+                                                        Some(UpdatePolicy::IgnoreThisUpdate),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Auto-update (default)")
+                                            .checked(policy == UpdatePolicy::AutoUpdate)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = w3.update(cx, |this, cx| {
+                                                    this.set_package_policy(
+                                                        manager,
+                                                        &id_clr,
+                                                        &ver_clr,
+                                                        None,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("upd-btn:{}:{id}", manager.as_str())))
+                                .outline()
+                                .small()
+                                .label("Update")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.request_update_with_prompt(
+                                        manager,
+                                        id.clone(),
+                                        name.clone(),
+                                        available.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
                 )
             }
         }))
+}
+
+/// Classify a version transition as `Major`, `Minor`, or `Patch` risk badge.
+fn semver_risk_tag(installed: &str, available: &str) -> Option<Tag> {
+    let parse_parts = |v: &str| -> Vec<u64> {
+        v.trim_start_matches(['v', 'V'])
+            .split(['.', '-', '+'])
+            .take(3)
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let a = parse_parts(installed);
+    let b = parse_parts(available);
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    if b[0] > a[0] {
+        Some(Tag::danger().outline().small().child("Major"))
+    } else if a.len() >= 2 && b.len() >= 2 && b[1] > a[1] {
+        Some(Tag::warning().outline().small().child("Minor"))
+    } else if a.len() >= 3 && b.len() >= 3 && b[2] > a[2] {
+        Some(Tag::success().outline().small().child("Patch"))
+    } else {
+        None
+    }
 }

@@ -1,15 +1,20 @@
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::empty::{
     Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     Styled as _, Window, div, rems,
@@ -20,8 +25,13 @@ use crate::ui::icons::render_app_icon;
 use crate::ui::search_view::source_tag;
 use crate::ui::skeletons::render_package_skeleton_rows;
 use crate::ui::ParcelApp;
+use crate::uninstaller::{
+    AppCategory, InstalledCategoryFilter, LeftoverConfidence, LeftoverKind, categorize_app,
+    is_package_manager_managed,
+};
 
-/// Installed apps inventory with instant local filtering, source pills, and safe uninstall.
+/// Installed apps inventory with BCU-inspired bulk uninstall, Apps/Games categorization,
+/// and a filter for apps not managed by Winget, Scoop, or Chocolatey repositories.
 pub fn render_installed_view(
     app: &ParcelApp,
     _window: &mut Window,
@@ -34,24 +44,64 @@ pub fn render_installed_view(
 
     let filter_text = app.installed_filter_text.to_ascii_lowercase();
     let filter_mgr = app.installed_source_filter;
+    let filter_cat = app.installed_category_filter;
+    let unmanaged_only = app.installed_unmanaged_only;
+
+    let total_games = app
+        .installed
+        .iter()
+        .filter(|a| categorize_app(a) == AppCategory::Games)
+        .count();
+    let total_unmanaged = app
+        .installed
+        .iter()
+        .filter(|a| !is_package_manager_managed(a))
+        .count();
+
     let filtered: Vec<&InstalledApp> = app
         .installed
         .iter()
         .filter(|entry| {
             let mgr_ok = filter_mgr.is_none_or(|m| entry.manager == m);
+            let cat_ok = match filter_cat {
+                InstalledCategoryFilter::All => true,
+                InstalledCategoryFilter::Apps => categorize_app(entry) == AppCategory::Apps,
+                InstalledCategoryFilter::Games => categorize_app(entry) == AppCategory::Games,
+            };
+            let compat_ok = !unmanaged_only || !is_package_manager_managed(entry);
             let txt_ok = filter_text.is_empty()
                 || entry.name.to_ascii_lowercase().contains(&filter_text)
                 || entry.id.to_ascii_lowercase().contains(&filter_text);
-            mgr_ok && txt_ok
+            mgr_ok && cat_ok && compat_ok && txt_ok
         })
         .collect();
 
-    let tab_index = match filter_mgr {
+    let filtered_keys: Vec<(PackageManager, Arc<str>)> = filtered
+        .iter()
+        .map(|e| (e.manager, e.id.clone()))
+        .collect();
+    let selected_in_view = filtered_keys
+        .iter()
+        .filter(|k| app.installed_selected.contains(*k))
+        .count();
+    let total_selected = app.installed_selected.len();
+    let all_selected = !filtered.is_empty() && selected_in_view == filtered.len();
+    let some_selected = selected_in_view > 0 && selected_in_view < filtered.len();
+
+    let source_tab_index = match filter_mgr {
         None => 0,
         Some(PackageManager::Winget) => 1,
         Some(PackageManager::Scoop) => 2,
         Some(PackageManager::Chocolatey) => 3,
     };
+
+    let cat_tab_index = match filter_cat {
+        InstalledCategoryFilter::All => 0,
+        InstalledCategoryFilter::Apps => 1,
+        InstalledCategoryFilter::Games => 2,
+    };
+
+    let weak_bulk = cx.entity().downgrade();
 
     v_flex()
         .size_full()
@@ -71,6 +121,7 @@ pub fn render_installed_view(
                         .w_full()
                         .justify_between()
                         .items_center()
+                        .gap_3()
                         .child(
                             v_flex()
                                 .gap_0p5()
@@ -85,26 +136,105 @@ pub fn render_installed_view(
                                                 .text_color(fg)
                                                 .child("Installed"),
                                         )
-                                        .child(Tag::secondary().small().child(format!("{}", filtered.len()))),
+                                        .child(
+                                            Tag::secondary()
+                                                .small()
+                                                .child(format!("{}", filtered.len())),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
                                         .text_color(muted_fg)
-                                        .child("Applications tracked across Winget, Scoop (portable), and Chocolatey."),
+                                        .child("Categorized into Apps & Games with bulk uninstall and unmanaged filtering."),
                                 ),
                         )
                         .child(
-                            Button::new("refresh-installed")
-                                .outline()
-                                .label(if app.is_scanning_updates { "Refreshing…" } else { "Refresh" })
-                                .icon(Icon::new(LucideIcon::RefreshCw))
-                                .loading(app.is_scanning_updates)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_scan(cx);
-                                })),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .when(total_selected > 0, |this| {
+                                    let selected_ids: Vec<String> = app
+                                        .installed_selected
+                                        .iter()
+                                        .map(|(m, id)| format!("{} ({})", id, m.as_str()))
+                                        .collect();
+                                    this.child(
+                                        Button::new("bulk-uninstall-btn")
+                                            .danger()
+                                            .icon(Icon::new(LucideIcon::Trash).small())
+                                            .label(format!("Uninstall selected ({total_selected})"))
+                                            .on_click(move |_, window, cx| {
+                                                let title = format!(
+                                                    "Uninstall {total_selected} selected item{}?",
+                                                    if total_selected == 1 { "" } else { "s" }
+                                                );
+                                                let preview = if selected_ids.len() <= 8 {
+                                                    selected_ids.join(", ")
+                                                } else {
+                                                    format!(
+                                                        "{}, and {} more",
+                                                        selected_ids[..8].join(", "),
+                                                        selected_ids.len() - 8
+                                                    )
+                                                };
+                                                let desc = format!(
+                                                    "Packages to remove: {preview}\n\nUser settings and data are kept unless you enable Deep clean."
+                                                );
+                                                let weak_ok = weak_bulk.clone();
+                                                window.open_alert_dialog(cx, move |alert, _, _| {
+                                                    let weak_inner = weak_ok.clone();
+                                                    alert
+                                                        .title(title.clone())
+                                                        .description(desc.clone())
+                                                        .confirm()
+                                                        .ok_text("Uninstall all")
+                                                        .ok_variant(ButtonVariant::Danger)
+                                                        .on_ok(move |_, window, cx| {
+                                                            let _ = weak_inner.update(cx, |this, cx| {
+                                                                this.uninstall_selected_installed(window, cx);
+                                                            });
+                                                            true
+                                                        })
+                                                });
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new("export-installed")
+                                        .outline()
+                                        .small()
+                                        .label("Export")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.export_installed_manifest(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("import-installed")
+                                        .outline()
+                                        .small()
+                                        .label("Import")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.import_installed_manifest(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("refresh-installed")
+                                        .outline()
+                                        .label(if app.is_scanning_updates {
+                                            "Refreshing…"
+                                        } else {
+                                            "Refresh"
+                                        })
+                                        .icon(Icon::new(LucideIcon::RefreshCw))
+                                        .loading(app.is_scanning_updates)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_scan(cx);
+                                        })),
+                                ),
                         ),
                 )
+                // Row 1: search input + source tabs
                 .child(
                     h_flex()
                         .w_full()
@@ -114,14 +244,18 @@ pub fn render_installed_view(
                             div().flex_1().min_w_0().child(
                                 Input::new(&app.installed_filter_input)
                                     .cleanable(true)
-                                    .prefix(Icon::new(LucideIcon::Search).small().text_color(muted_fg)),
+                                    .prefix(
+                                        Icon::new(LucideIcon::Search)
+                                            .small()
+                                            .text_color(muted_fg),
+                                    ),
                             ),
                         )
                         .child(
                             TabBar::new("installed-source-tabs")
                                 .segmented()
                                 .small()
-                                .selected_index(tab_index)
+                                .selected_index(source_tab_index)
                                 .child(Tab::new().label("All"))
                                 .child(Tab::new().label("Winget"))
                                 .child(Tab::new().label("Scoop (portable)"))
@@ -136,7 +270,208 @@ pub fn render_installed_view(
                                     cx.notify();
                                 })),
                         ),
-                ),
+                )
+                // Row 2: category tabs (All / Apps / Games) + unmanaged filter chip
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    TabBar::new("installed-category-tabs")
+                                        .segmented()
+                                        .small()
+                                        .selected_index(cat_tab_index)
+                                        .child(Tab::new().label("All"))
+                                        .child(Tab::new().label("Apps"))
+                                        .child(Tab::new().label(format!("Games ({total_games})")))
+                                        .on_click(cx.listener(|this, ix, _, cx| {
+                                            this.installed_category_filter = match ix {
+                                                1 => InstalledCategoryFilter::Apps,
+                                                2 => InstalledCategoryFilter::Games,
+                                                _ => InstalledCategoryFilter::All,
+                                            };
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("installed-unmanaged-toggle")
+                                        .small()
+                                        .map(|b| {
+                                            if unmanaged_only {
+                                                b.primary()
+                                            } else {
+                                                b.outline()
+                                            }
+                                        })
+                                        .icon(Icon::new(LucideIcon::Package).xsmall())
+                                        .label(format!(
+                                            "Not in Winget/Scoop/Choco ({total_unmanaged})"
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.installed_unmanaged_only =
+                                                !this.installed_unmanaged_only;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("installed-deep-clean-toggle")
+                                        .small()
+                                        .map(|b| {
+                                            if app.deep_clean_after_uninstall {
+                                                b.primary()
+                                            } else {
+                                                b.outline()
+                                            }
+                                        })
+                                        .icon(Icon::new(LucideIcon::Trash).xsmall())
+                                        .label(if app.deep_clean_after_uninstall {
+                                            "Deep clean: On"
+                                        } else {
+                                            "Deep clean: Off"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.deep_clean_after_uninstall =
+                                                !this.deep_clean_after_uninstall;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                // BCU-style Deep Clean leftover review panel (skippable in 1 click)
+                .when(app.is_scanning_leftovers || !app.leftover_items.is_empty(), |this| {
+                    let selected_leftovers = app
+                        .leftover_items
+                        .iter()
+                        .filter(|i| i.selected)
+                        .count();
+                    this.child(
+                        v_flex()
+                            .w_full()
+                            .p_3()
+                            .gap_2()
+                            .rounded_lg()
+                            .bg(muted.opacity(0.6))
+                            .border_1()
+                            .border_color(border)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .when(app.is_scanning_leftovers, |h| {
+                                                h.child(Spinner::new().xsmall())
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(fg)
+                                                    .child(if app.is_scanning_leftovers {
+                                                        "Scanning for leftover files & registry keys…"
+                                                            .to_string()
+                                                    } else {
+                                                        format!(
+                                                            "Deep clean found {} leftover item{}",
+                                                            app.leftover_items.len(),
+                                                            if app.leftover_items.len() == 1 {
+                                                                ""
+                                                            } else {
+                                                                "s"
+                                                            }
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .when(selected_leftovers > 0, |h| {
+                                                h.child(
+                                                    Button::new("delete-leftovers-btn")
+                                                        .danger()
+                                                        .small()
+                                                        .label(format!(
+                                                            "Delete selected ({selected_leftovers})"
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.delete_selected_leftovers(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("skip-leftovers-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Skip")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.dismiss_leftovers(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .children(app.leftover_items.iter().enumerate().take(12).map(
+                                |(ix, item)| {
+                                    let conf_tag = match item.confidence {
+                                        LeftoverConfidence::Safe => {
+                                            Tag::success().small().child("Safe")
+                                        }
+                                        LeftoverConfidence::Check => {
+                                            Tag::warning().outline().small().child("Check")
+                                        }
+                                        LeftoverConfidence::Caution => {
+                                            Tag::danger().outline().small().child("Caution")
+                                        }
+                                    };
+                                    let kind_label = match item.kind {
+                                        LeftoverKind::Folder => "Folder",
+                                        LeftoverKind::RegistryKey => "Registry",
+                                    };
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Checkbox::new(SharedString::from(format!(
+                                                "leftover-cb:{ix}"
+                                            )))
+                                            .checked(item.selected)
+                                            .on_change(cx.listener(
+                                                move |this, checked, _, cx| {
+                                                    this.toggle_leftover_selected(
+                                                        ix, *checked, cx,
+                                                    );
+                                                },
+                                            )),
+                                        )
+                                        .child(conf_tag)
+                                        .child(Tag::secondary().small().child(kind_label))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .truncate()
+                                                .child(SharedString::from(item.path.clone())),
+                                        )
+                                },
+                            )),
+                    )
+                }),
         )
         .child(
             div()
@@ -165,12 +500,13 @@ pub fn render_installed_view(
                                         )
                                         .title(EmptyTitle::new().child("No installed apps shown"))
                                         .description(EmptyDescription::new().child(
-                                            "Try clearing your filter or press Refresh to scan your system.",
+                                            "Try clearing your filters or press Refresh to scan your system.",
                                         )),
                                 ),
                             ),
                         )
                     } else {
+                        let select_keys = filtered_keys.clone();
                         this.child(
                             v_flex()
                                 .w_full()
@@ -180,17 +516,45 @@ pub fn render_installed_view(
                                         .px_6()
                                         .py_2()
                                         .gap_4()
+                                        .items_center()
                                         .bg(muted.opacity(0.45))
                                         .border_b_1()
                                         .border_color(border)
                                         .text_xs()
                                         .font_medium()
                                         .text_color(muted_fg)
+                                        .child(
+                                            Checkbox::new("select-all-installed")
+                                                .checked(all_selected)
+                                                .indeterminate(some_selected)
+                                                .accessibility_label("Select all visible apps")
+                                                .on_change(cx.listener(
+                                                    move |this, checked, _, cx| {
+                                                        this.set_installed_selected_batch(
+                                                            select_keys.clone(),
+                                                            *checked,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
                                         .child(div().w_8().flex_shrink_0())
                                         .child(div().flex_1().min_w_0().child("Application"))
-                                        .child(div().w(rems(7.0)).flex_shrink_0().text_right().child("Version"))
+                                        .child(
+                                            div()
+                                                .w(rems(7.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .child("Version"),
+                                        )
                                         .child(div().w(rems(9.0)).flex_shrink_0().child("Manager"))
-                                        .child(div().w(rems(7.0)).flex_shrink_0().text_right().child("Action")),
+                                        .child(
+                                            div()
+                                                .w(rems(7.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .child("Action"),
+                                        ),
                                 )
                                 .children(filtered.into_iter().map(|entry| {
                                     let border = cx.theme().border;
@@ -198,8 +562,13 @@ pub fn render_installed_view(
                                     let muted_fg = cx.theme().muted_foreground;
                                     let list_hover = cx.theme().list_hover;
                                     let id = entry.id.clone();
+                                    let id_cb = entry.id.clone();
                                     let name = entry.name.clone();
                                     let mgr = entry.manager;
+                                    let is_selected =
+                                        app.installed_selected.contains(&(mgr, id.clone()));
+                                    let is_game = categorize_app(entry) == AppCategory::Games;
+                                    let is_unmanaged = !is_package_manager_managed(entry);
                                     let row_id = ElementId::from(SharedString::from(format!(
                                         "inst:{}:{id}",
                                         mgr.as_str()
@@ -216,6 +585,22 @@ pub fn render_installed_view(
                                         .border_b_1()
                                         .border_color(border)
                                         .hover(|el| el.bg(list_hover))
+                                        .child(
+                                            Checkbox::new(SharedString::from(format!(
+                                                "inst-cb:{}:{id}",
+                                                mgr.as_str()
+                                            )))
+                                            .checked(is_selected)
+                                            .accessibility_label(format!("Select {name}"))
+                                            .on_change(cx.listener(move |this, checked, _, cx| {
+                                                this.toggle_installed_selected(
+                                                    mgr,
+                                                    id_cb.clone(),
+                                                    *checked,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
                                         .child(render_app_icon(
                                             &entry.name,
                                             &entry.canonical_key,
@@ -228,19 +613,43 @@ pub fn render_installed_view(
                                                 .min_w_0()
                                                 .gap_0p5()
                                                 .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_medium()
-                                                        .text_color(fg)
-                                                        .truncate()
-                                                        .child(SharedString::from(entry.name.as_ref().to_string())),
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_medium()
+                                                                .text_color(fg)
+                                                                .truncate()
+                                                                .child(SharedString::from(
+                                                                    entry.name.as_ref().to_string(),
+                                                                )),
+                                                        )
+                                                        .when(is_game, |this| {
+                                                            this.child(
+                                                                Tag::primary()
+                                                                    .small()
+                                                                    .child("Game"),
+                                                            )
+                                                        })
+                                                        .when(is_unmanaged, |this| {
+                                                            this.child(
+                                                                Tag::secondary()
+                                                                    .small()
+                                                                    .child("Unmanaged"),
+                                                            )
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(muted_fg)
                                                         .truncate()
-                                                        .child(SharedString::from(entry.id.as_ref().to_string())),
+                                                        .child(SharedString::from(
+                                                            entry.id.as_ref().to_string(),
+                                                        )),
                                                 ),
                                         )
                                         .child(
@@ -251,56 +660,83 @@ pub fn render_installed_view(
                                                 .text_color(muted_fg)
                                                 .text_right()
                                                 .truncate()
-                                                .child(SharedString::from(entry.version.as_ref().to_string())),
+                                                .child(SharedString::from(
+                                                    entry.version.as_ref().to_string(),
+                                                )),
                                         )
-                                        .child(div().w(rems(9.0)).flex_shrink_0().child(source_tag(mgr)))
                                         .child(
-                                            div().w(rems(7.0)).flex_shrink_0().flex().justify_end().child(
-                                                Button::new(SharedString::from(format!(
-                                                    "uninst:{}:{id}",
-                                                    mgr.as_str()
-                                                )))
-                                                .ghost()
-                                                .small()
-                                                .icon(Icon::new(LucideIcon::Trash).xsmall())
-                                                .label("Remove")
-                                                .on_click(move |_, window, cx| {
-                                                    let title = format!("Uninstall “{name}”?");
-                                                    let desc = format!(
-                                                        "This will remove {id} using {}.",
-                                                        mgr.display_label()
-                                                    );
-                                                    let weak_ok = weak.clone();
-                                                    let id_ok = id.clone();
-                                                    let name_ok = name.clone();
-                                                    window.open_alert_dialog(cx, move |alert, _, _| {
-                                                        let weak_inner = weak_ok.clone();
-                                                        let id_inner = id_ok.clone();
-                                                        let name_inner = name_ok.clone();
-                                                        alert
-                                                            .title(title.clone())
-                                                            .description(desc.clone())
-                                                            .confirm()
-                                                            .ok_text("Uninstall")
-                                                            .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
-                                                            .on_ok(move |_, window, cx| {
-                                                                let _ = weak_inner.update(cx, |this, cx| {
-                                                                    this.enqueue_task(
-                                                                        TaskKind::Uninstall,
-                                                                        mgr,
-                                                                        id_inner.clone(),
-                                                                        name_inner.clone(),
-                                                                        None,
-                                                                        false,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                });
-                                                                true
-                                                            })
-                                                    });
-                                                }),
-                                            ),
+                                            div()
+                                                .w(rems(9.0))
+                                                .flex_shrink_0()
+                                                .child(source_tag(mgr)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(rems(7.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .justify_end()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "uninst:{}:{id}",
+                                                        mgr.as_str()
+                                                    )))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(Icon::new(LucideIcon::Trash).xsmall())
+                                                    .label("Uninstall")
+                                                    .on_click(move |_, window, cx| {
+                                                        let title =
+                                                            format!("Uninstall “{name}”?");
+                                                        let desc = format!(
+                                                            "This will remove {id} using {}.",
+                                                            mgr.display_label()
+                                                        );
+                                                        let weak_ok = weak.clone();
+                                                        let id_ok = id.clone();
+                                                        let name_ok = name.clone();
+                                                        window.open_alert_dialog(
+                                                            cx,
+                                                            move |alert, _, _| {
+                                                                let weak_inner = weak_ok.clone();
+                                                                let id_inner = id_ok.clone();
+                                                                let name_inner = name_ok.clone();
+                                                                alert
+                                                                    .title(title.clone())
+                                                                    .description(desc.clone())
+                                                                    .confirm()
+                                                                    .ok_text("Uninstall")
+                                                                    .ok_variant(
+                                                                        ButtonVariant::Danger,
+                                                                    )
+                                                                    .on_ok(move |_, window, cx| {
+                                                                        let _ = weak_inner.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                if this.deep_clean_after_uninstall {
+                                                                                    this.deep_clean_pending.push((
+                                                                                        name_inner.as_ref().to_string(),
+                                                                                        id_inner.as_ref().to_string(),
+                                                                                    ));
+                                                                                }
+                                                                                this.enqueue_task(
+                                                                                    TaskKind::Uninstall,
+                                                                                    mgr,
+                                                                                    id_inner.clone(),
+                                                                                    name_inner.clone(),
+                                                                                    None,
+                                                                                    false,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        true
+                                                                    })
+                                                            },
+                                                        );
+                                                    }),
+                                                ),
                                         )
                                 })),
                         )
@@ -308,5 +744,3 @@ pub fn render_installed_view(
                 }),
         )
 }
-
-use gpui_kit::prelude::FluentBuilder as _;

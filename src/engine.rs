@@ -323,10 +323,14 @@ fn build_args(
                 "--id".to_string(),
                 package_id.to_string(),
                 "--exact".to_string(),
-                "--accept-package-agreements".to_string(),
                 "--accept-source-agreements".to_string(),
                 "--disable-interactivity".to_string(),
             ];
+            // `--accept-package-agreements` is only valid on install/upgrade;
+            // passing it to `winget uninstall` fails with -1978335230 (invalid CLI args).
+            if matches!(kind, TaskKind::Install | TaskKind::Update) {
+                args.push("--accept-package-agreements".to_string());
+            }
             if silent {
                 args.push("--silent".to_string());
             }
@@ -521,6 +525,44 @@ pub fn execute_package_local(
             "This package is installed in the user scope.".into(),
         ));
     }
+    // WinGet error -1978335145: modified portable package requires `--force` to remove/upgrade.
+    if manager == PackageManager::Winget
+        && (code == -1_978_335_145
+            || message
+                .to_ascii_lowercase()
+                .contains("portable package as it has been modified"))
+    {
+        return Err(ParcelError::ProcessFailed {
+            code,
+            message: format!(
+                "{message} — Modified portable package. Retry with --force enabled or update manually."
+            ),
+        });
+    }
+    // WinGet error -1978335226 (0x8A150006): installer/uninstaller failed; log path is in message.
+    if manager == PackageManager::Winget && code == -1_978_335_226 {
+        return Err(ParcelError::ProcessFailed {
+            code,
+            message: format!(
+                "{message} — Installer failed. Close any running instance of the app and retry, or check the installer log."
+            ),
+        });
+    }
+    // WinGet error -1978335184 (0x8A150030) wrapping MSI 1603 (ERROR_INSTALL_FAILURE):
+    // usually means files are locked by a running app/editor or the existing MSI entry is stale.
+    if manager == PackageManager::Winget
+        && (code == -1_978_335_184 || message.contains("exit code: 1603"))
+    {
+        let hint = if package_id.to_ascii_lowercase().contains("rust") {
+            "MSI error 1603: close cargo/rustc/rust-analyzer/editors holding Rust open, or update via `rustup update`."
+        } else {
+            "MSI error 1603: close any running instance of the app and retry, or uninstall the old version first."
+        };
+        return Err(ParcelError::ProcessFailed {
+            code,
+            message: format!("{message} — {hint}"),
+        });
+    }
     Err(ParcelError::ProcessFailed { code, message })
 }
 
@@ -533,9 +575,226 @@ pub struct PackageCommand<'a> {
     pub allow_uac_prompt: bool,
 }
 
+/// Processes that must NEVER be closed automatically during package updates/uninstalls.
+const PROTECTED_PROCESSES: &[&str] = &[
+    "allgetgpui",
+    "explorer",
+    "svchost",
+    "winlogon",
+    "csrss",
+    "lsass",
+    "dwm",
+    "conhost",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "taskmgr",
+    "winget",
+    "choco",
+    "scoop",
+    "services",
+    "system",
+    "wininit",
+    "smss",
+    "sihost",
+    "searchhost",
+    "startmenuexperiencehost",
+];
+
+fn normalize_proc_token(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Build safe normalized executable tokens for matching running processes to a WinGet/Scoop/Choco ID.
+fn package_process_tokens(package_id: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let tail = package_id
+        .rsplit(['.', '/', '\\'])
+        .next()
+        .unwrap_or(package_id);
+    let tail_norm = normalize_proc_token(tail);
+    if tail_norm.len() >= 3 {
+        tokens.push(tail_norm.clone());
+    }
+    // Strip common packaging suffixes (`desktop`, `app`, `install`, `portable`).
+    for suffix in ["desktop", "install", "portable", "setup", "lts"] {
+        if let Some(stripped) = tail_norm.strip_suffix(suffix)
+            && stripped.len() >= 4
+        {
+            tokens.push(stripped.to_string());
+        }
+    }
+    // Known mismatches between package ID tail and exe name.
+    let id_lower = package_id.to_ascii_lowercase();
+    if id_lower == "microsoft.visualstudiocode" {
+        tokens.push("code".to_string());
+    } else if id_lower.contains("epicgameslauncher") {
+        tokens.push("epicgameslauncher".to_string());
+    } else if id_lower.contains("obsstudio") {
+        tokens.push("obs64".to_string());
+    } else if id_lower.contains("playnite") {
+        tokens.push("playnitedesktopapp".to_string());
+        tokens.push("playnitefullscreenapp".to_string());
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+fn process_matches_package(proc_name: &str, tokens: &[String]) -> bool {
+    let norm = normalize_proc_token(proc_name);
+    if norm.len() < 3 || PROTECTED_PROCESSES.contains(&norm.as_str()) {
+        return false;
+    }
+    tokens.iter().any(|tok| norm == *tok)
+}
+
+/// Return `true` if a running process matching `package_id` currently has a visible window.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn is_package_open_in_foreground(package_id: &str) -> bool {
+    let tokens = package_process_tokens(package_id);
+    if tokens.is_empty() {
+        return false;
+    }
+    // Static script — zero user input interpolated into the command string.
+    const SCRIPT: &str =
+        "Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { $_.ProcessName }";
+    let Ok(output) = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .any(|line| process_matches_package(line.trim(), &tokens))
+}
+
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub fn is_package_open_in_foreground(_package_id: &str) -> bool {
+    false
+}
+
+/// Find and close running instances matching `package_id`, returning their unique executable
+/// paths so updates can seamlessly reopen them afterward.
+#[cfg(target_os = "windows")]
+fn close_running_instances_for(package_id: &str) -> Vec<PathBuf> {
+    let tokens = package_process_tokens(package_id);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    // Static PowerShell script — zero user input interpolated into the command string.
+    const SCRIPT: &str = "Get-Process | Where-Object { $_.Path } | ForEach-Object { \"$($_.Id)|$($_.ProcessName)|$($_.Path)\" }";
+    let Ok(output) = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    let self_pid = std::process::id();
+    let mut matched: Vec<(u32, String, PathBuf)> = Vec::new();
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '|');
+        let (Some(pid_str), Some(name), Some(path_str)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        if process_matches_package(name.trim(), &tokens) {
+            matched.push((pid, name.trim().to_string(), PathBuf::from(path_str.trim())));
+        }
+    }
+
+    if matched.is_empty() {
+        return Vec::new();
+    }
+
+    let mut reopen_paths: Vec<PathBuf> = Vec::new();
+    for (pid, name, exe_path) in &matched {
+        logger::info(&format!(
+            "Closing running instance before package operation: {name} (PID {pid})"
+        ));
+        // Try graceful close first so the app can flush its state.
+        let _ = hidden_command("taskkill.exe")
+            .args(["/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !reopen_paths.iter().any(|p| p == exe_path) {
+            reopen_paths.push(exe_path.clone());
+        }
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(800));
+
+    // Force-close any matched PID still lingering so installers never hit locked files.
+    for (pid, _name, _exe_path) in &matched {
+        let _ = hidden_command("taskkill.exe")
+            .args(["/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    reopen_paths
+}
+
+#[cfg(not(target_os = "windows"))]
+fn close_running_instances_for(_package_id: &str) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Reopen executables that were closed prior to an update.
+///
+/// **Security invariant:** Never spawn a user app while this process is elevated —
+/// elevated privileges belong strictly to package updates, never to the updated app.
+fn reopen_closed_instances(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    if crate::elevation::is_process_elevated() {
+        logger::warn(
+            "Skipping automatic app reopen because current process is elevated (refusing to grant admin privileges to updated app)",
+        );
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    for exe in paths {
+        if exe.is_file() {
+            logger::info(&format!(
+                "Reopening app unelevated (elevated=false) after update: {}",
+                exe.display()
+            ));
+            let _ = Command::new(exe).spawn();
+        }
+    }
+}
+
 /// Dispatch a package operation:
 /// - **Scoop** always runs unelevated directly in the UI process.
 /// - **WinGet** & **Chocolatey** reuse the single persistent elevated helper when authorized.
+/// - Automatically closes matching running instances before **Update** / **Uninstall** and
+///   reopens them after a successful **Update**.
 pub fn execute_package_smart(
     cmd: PackageCommand<'_>,
     elevated: &ElevatedSession,
@@ -546,6 +805,34 @@ pub fn execute_package_smart(
     if cancel.load(Ordering::Relaxed) {
         return Err(ParcelError::Cancelled);
     }
+
+    let kind = cmd.kind;
+    let reopen_paths = if matches!(kind, TaskKind::Update | TaskKind::Uninstall) {
+        let closed = close_running_instances_for(cmd.package_id);
+        if !closed.is_empty() {
+            on_progress(ProgressSnapshot::initial("Closed running app…"));
+        }
+        closed
+    } else {
+        Vec::new()
+    };
+
+    let result = execute_package_smart_inner(cmd, elevated, cancel, on_pid, on_progress);
+
+    if result.is_ok() && !reopen_paths.is_empty() && kind == TaskKind::Update {
+        reopen_closed_instances(&reopen_paths);
+    }
+
+    result
+}
+
+fn execute_package_smart_inner(
+    cmd: PackageCommand<'_>,
+    elevated: &ElevatedSession,
+    cancel: Arc<AtomicBool>,
+    on_pid: &mut dyn FnMut(u32),
+    on_progress: &mut dyn FnMut(ProgressSnapshot),
+) -> Result<()> {
 
     if cmd.manager.runs_unelevated() {
         return execute_package_local(
