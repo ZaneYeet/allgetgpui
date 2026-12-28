@@ -39,7 +39,8 @@ use crate::elevation::ElevatedSession;
 use crate::engine::{
     PackageCommand, detect_managers, execute_package_smart, extract_local_app_icons,
     fetch_package_metadata_parallel, icons_cache_dir, install_package_manager,
-    is_package_open_in_foreground, scan_installed_and_updates, search_all_streaming,
+    is_package_open_in_foreground, launch_installed_app, scan_installed_and_updates,
+    search_all_streaming,
 };
 use crate::logger;
 use crate::memory::working_set_mb;
@@ -321,7 +322,6 @@ impl ParcelApp {
                                 state.elevated.shutdown();
                                 tray::remove_tray();
                                 cx.quit();
-                                std::process::exit(0);
                             }
                         }
                     }
@@ -1652,6 +1652,33 @@ impl ParcelApp {
         }
     }
 
+    pub fn open_installed_app(
+        &mut self,
+        name: Arc<str>,
+        id: Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name_bg = name.clone();
+        let id_bg = id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { launch_installed_app(&name_bg, &id_bg) })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update_in(cx, |_, window, cx| {
+                    window.push_notification(
+                        Notification::warning(format!("Could not open {name}"))
+                            .message(err.to_string()),
+                        cx,
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn open_log_file(&self) {
         if crate::elevation::is_process_elevated() {
             logger::warn("Refusing to launch notepad.exe while elevated");
@@ -1932,7 +1959,7 @@ impl ParcelApp {
                                                 state.updates.retain(|u| !(u.id == pkg_id && u.manager == mgr));
                                                 cache::save_cache(&state.installed, &state.updates, &state.skipped_updates);
                                             }
-                                            if item.kind == TaskKind::Uninstall {
+                                            if matches!(item.kind, TaskKind::Uninstall | TaskKind::ForceUninstall) {
                                                 let pkg_id = item.package_id.clone();
                                                 let pkg_name = item.package_name.clone();
                                                 let mgr = item.manager;

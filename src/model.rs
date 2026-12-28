@@ -134,6 +134,7 @@ pub enum TaskKind {
     Install,
     Update,
     Uninstall,
+    ForceUninstall,
 }
 
 impl TaskKind {
@@ -143,6 +144,7 @@ impl TaskKind {
             Self::Install => "Install",
             Self::Update => "Update",
             Self::Uninstall => "Uninstall",
+            Self::ForceUninstall => "Force Uninstall",
         }
     }
 
@@ -152,6 +154,7 @@ impl TaskKind {
             Self::Install => "Installing",
             Self::Update => "Updating",
             Self::Uninstall => "Uninstalling",
+            Self::ForceUninstall => "Force removing",
         }
     }
 
@@ -160,7 +163,7 @@ impl TaskKind {
         match self {
             Self::Install => "Installed",
             Self::Update => "Updated",
-            Self::Uninstall => "Removed",
+            Self::Uninstall | Self::ForceUninstall => "Removed",
         }
     }
 }
@@ -316,6 +319,22 @@ pub fn is_safe_package_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '/' | '@'))
 }
 
+/// Check that an uninstall identifier (which may be a native Windows `ARP\...`,
+/// `MSIX\...`, `{GUID}`, or display-like ID) contains no shell metacharacters or control bytes.
+#[must_use]
+pub fn is_safe_uninstall_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 260
+        && !id.starts_with('-')
+        && id.chars().all(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '"' | '\'' | '`' | '&' | '|' | ';' | '<' | '>' | '%' | '$' | '^'
+                )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +358,20 @@ mod tests {
         assert!(!is_safe_package_id(""));
         assert!(!is_safe_package_id("--force"));
         assert!(!is_safe_package_id("foo & calc"));
+    }
+
+    #[test]
+    fn safe_uninstall_id_accepts_arp_msix_and_guid_entries() {
+        assert!(is_safe_uninstall_id(
+            r"ARP\Machine\X64\{34F9D67D-A486-4814-8AC0-062AA8D6A709}_is1"
+        ));
+        assert!(is_safe_uninstall_id(r"ARP\Machine\X64\Steam App 714010"));
+        assert!(is_safe_uninstall_id(
+            r"MSIX\AdvancedMicroDevicesInc-2.AMDRadeonSoftware_10.25.10397.0_x64__0a9344xs7nr4m"
+        ));
+        assert!(!is_safe_uninstall_id(""));
+        assert!(!is_safe_uninstall_id("--id"));
+        assert!(!is_safe_uninstall_id("foo & calc.exe"));
+        assert!(!is_safe_uninstall_id("foo;rm -rf /"));
     }
 }

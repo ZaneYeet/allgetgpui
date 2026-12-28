@@ -255,7 +255,6 @@ fn render_search_row(
     let fg = cx.theme().foreground;
     let muted_fg = cx.theme().muted_foreground;
     let list_hover = cx.theme().list_hover;
-    let success = cx.theme().success;
 
     let key = group.canonical_key.clone();
     let active_manager = active.manager;
@@ -466,15 +465,20 @@ fn render_search_row(
                                 ),
                         )
                     }
-                    TaskStatus::Completed => this.child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .text_xs()
-                            .text_color(success)
-                            .child(Icon::new(LucideIcon::Check).xsmall())
-                            .child("Installed"),
-                    ),
+                    TaskStatus::Completed => this.child({
+                        let open_name = active_name.clone();
+                        let open_id = active_id.clone();
+                        Button::new(SharedString::from(format!(
+                            "open-done:{}:{active_id}",
+                            active_manager.as_str()
+                        )))
+                        .outline()
+                        .small()
+                        .label("Open")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_installed_app(open_name.clone(), open_id.clone(), window, cx);
+                        }))
+                    }),
                     TaskStatus::Skipped(_) => this.child(
                         div()
                             .text_xs()
@@ -507,14 +511,21 @@ fn render_search_row(
                     ),
                 }
             } else if already_installed {
-                this.child(
-                    Button::new(SharedString::from(format!("installed:{}:{}", active_manager.as_str(), active_id)))
-                        .ghost()
-                        .small()
-                        .disabled(true)
-                        .icon(Icon::new(LucideIcon::Check).xsmall())
-                        .label("Installed"),
-                )
+                this.child({
+                    let open_name = active_name.clone();
+                    let open_id = active_id.clone();
+                    Button::new(SharedString::from(format!(
+                        "open-search:{}:{}",
+                        active_manager.as_str(),
+                        active_id
+                    )))
+                    .outline()
+                    .small()
+                    .label("Open")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_installed_app(open_name.clone(), open_id.clone(), window, cx);
+                    }))
+                })
             } else {
                 this.child(render_install_btn(active_manager, active_id, active_name, active_version, trust_status, choco_downloads, "Install", cx))
             }

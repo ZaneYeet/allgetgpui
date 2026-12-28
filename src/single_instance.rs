@@ -10,9 +10,7 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
 
     const MUTEX_NAME: &str = r"Local\allgetgpui-single-instance";
     const WAKE_EVENT_MSG: &str = "allgetgpuiTrayWindowClass";
@@ -59,29 +57,21 @@ mod win {
     }
 
     fn wake_existing_instance() {
-        // Send WM_SHOW_EXISTING (WM_APP + 43) to the existing tray window so it restores the GUI.
+        // Send WM_WAKE_EXISTING (WM_APP + 43) to the existing tray window so it restores the GUI.
+        // Retry briefly in case the first instance is still initializing its tray window at login.
         let class_name: Vec<u16> = OsStr::new(WAKE_EVENT_MSG)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        unsafe {
-            let tray_hwnd = FindWindowW(class_name.as_ptr(), std::ptr::null());
+        for _ in 0..10 {
+            let tray_hwnd = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
             if !tray_hwnd.is_null() {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-                PostMessageW(tray_hwnd, WM_APP + 43, 0, 0);
-            } else {
-                // Fallback: locate a window titled "allgetgpui".
-                let title: Vec<u16> = OsStr::new("allgetgpui")
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-                if !hwnd.is_null() {
-                    ShowWindow(hwnd, SW_SHOW);
-                    ShowWindow(hwnd, SW_RESTORE);
-                    SetForegroundWindow(hwnd);
+                unsafe {
+                    PostMessageW(tray_hwnd, WM_APP + 43, 0, 0);
                 }
+                return;
             }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 }

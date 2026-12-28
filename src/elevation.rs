@@ -9,7 +9,7 @@
 //! - Passes `--parent-pid <pid>` so the helper exits automatically when the GUI exits.
 //! - Retries `ERROR_PIPE_BUSY` via `WaitNamedPipeW` and logs exact Win32 error codes.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ParcelError, Result};
 use crate::logger;
-use crate::model::{is_safe_package_id, PackageManager, TaskKind};
+use crate::model::{is_safe_package_id, is_safe_uninstall_id, PackageManager, TaskKind};
 use crate::progress::ProgressSnapshot;
 
 /// Strictly typed IPC request sent to the elevated helper (no arbitrary shell execution).
@@ -215,7 +215,11 @@ impl ElevatedSession {
         on_pid: &mut dyn FnMut(u32),
         on_progress: &mut dyn FnMut(ProgressSnapshot),
     ) -> Result<()> {
-        if !is_safe_package_id(package_id) {
+        let id_ok = match kind {
+            TaskKind::Uninstall | TaskKind::ForceUninstall => is_safe_uninstall_id(package_id),
+            TaskKind::Install | TaskKind::Update => is_safe_package_id(package_id),
+        };
+        if !id_ok {
             return Err(ParcelError::InvalidPackageId(package_id.to_string()));
         }
 
@@ -274,7 +278,7 @@ impl ElevatedSession {
         }
     }
 
-    /// Gracefully shut down the elevated helper if running.
+    /// Gracefully shut down the elevated helper if running (short timeout so closing never hangs).
     pub fn shutdown(&self) {
         self.inner
             .authorized
@@ -292,7 +296,19 @@ impl ElevatedSession {
             let pipe = self.inner.pipe_name.lock().ok().and_then(|mut g| g.take());
             if let Some(name) = pipe {
                 logger::info("Shutting down elevated helper");
-                let _ = send_once(&name, &HelperRequest::Shutdown, &mut |_| {}, &mut |_| {});
+                // Send shutdown with a short timeout on a detached thread so UI exit never blocks.
+                std::thread::Builder::new()
+                    .name("allgetgpui-helper-shutdown".into())
+                    .spawn(move || {
+                        let _ = send_once_timeout(
+                            &name,
+                            &HelperRequest::Shutdown,
+                            std::time::Duration::from_millis(300),
+                            &mut |_| {},
+                            &mut |_| {},
+                        );
+                    })
+                    .ok();
             }
         }
     }
@@ -554,7 +570,10 @@ fn handle_helper_client(pipe: std::fs::File) -> bool {
         Ok(w) => w,
         Err(_) => return false,
     };
-    let mut reader = BufReader::with_capacity(4096, pipe);
+    // Security hardening: cap IPC request line to 8 KiB so a same-user process cannot
+    // exhaust the elevated helper's memory by sending an unbounded line.
+    const MAX_IPC_LINE_BYTES: u64 = 8 * 1024;
+    let mut reader = BufReader::with_capacity(4096, pipe.take(MAX_IPC_LINE_BYTES));
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
         return false;
@@ -602,7 +621,11 @@ fn handle_helper_client(pipe: std::fs::File) -> bool {
             package_id,
             silent,
         } => {
-            if !is_safe_package_id(&package_id) || manager.runs_unelevated() {
+            let id_ok = match kind {
+                TaskKind::Uninstall | TaskKind::ForceUninstall => is_safe_uninstall_id(&package_id),
+                TaskKind::Install | TaskKind::Update => is_safe_package_id(&package_id),
+            };
+            if !id_ok || manager.runs_unelevated() {
                 let _ = write_json_line(
                     &mut writer,
                     &HelperResponse::Done {
@@ -753,7 +776,10 @@ fn spawn_elevated_helper(pipe_name: &str, parent_pid: u32) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn open_pipe_with_retry(pipe_name: &str) -> std::io::Result<std::fs::File> {
+fn open_pipe_with_timeout(
+    pipe_name: &str,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::fs::File> {
     use std::ffi::OsStr;
     use std::fs::OpenOptions;
     use std::os::windows::ffi::OsStrExt;
@@ -763,14 +789,15 @@ fn open_pipe_with_retry(pipe_name: &str) -> std::io::Result<std::fs::File> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match OpenOptions::new().read(true).write(true).open(pipe_name) {
             Ok(file) => return Ok(file),
             Err(err) if err.raw_os_error() == Some(231) && std::time::Instant::now() < deadline => {
                 // ERROR_PIPE_BUSY: wait for an available instance and retry cleanly.
+                let wait_ms = timeout.as_millis().clamp(50, 1000) as u32;
                 unsafe {
-                    WaitNamedPipeW(wide.as_ptr(), 1000);
+                    WaitNamedPipeW(wide.as_ptr(), wait_ms);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
@@ -786,7 +813,24 @@ fn send_once(
     on_pid: &mut dyn FnMut(u32),
     on_progress: &mut dyn FnMut(ProgressSnapshot),
 ) -> Result<HelperResponse> {
-    let mut file = open_pipe_with_retry(pipe_name)?;
+    send_once_timeout(
+        pipe_name,
+        req,
+        std::time::Duration::from_secs(10),
+        on_pid,
+        on_progress,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn send_once_timeout(
+    pipe_name: &str,
+    req: &HelperRequest,
+    timeout: std::time::Duration,
+    on_pid: &mut dyn FnMut(u32),
+    on_progress: &mut dyn FnMut(ProgressSnapshot),
+) -> Result<HelperResponse> {
+    let mut file = open_pipe_with_timeout(pipe_name, timeout)?;
     serde_json::to_writer(&mut file, req)?;
     file.write_all(b"\n")?;
     file.flush()?;

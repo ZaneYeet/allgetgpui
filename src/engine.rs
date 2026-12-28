@@ -18,8 +18,8 @@ use crate::elevation::ElevatedSession;
 use crate::error::{ParcelError, Result};
 use crate::logger;
 use crate::model::{
-    is_safe_package_id, GroupedPackage, InstalledApp, ManagerAvailability, PackageManager,
-    PackageVariant, TaskKind, UpdateItem,
+    is_safe_package_id, is_safe_uninstall_id, GroupedPackage, InstalledApp, ManagerAvailability,
+    PackageManager, PackageVariant, TaskKind, UpdateItem,
 };
 use crate::parser::{
     parse_choco_list, parse_choco_outdated, parse_choco_search, parse_progress_line,
@@ -317,7 +317,7 @@ fn build_args(
                 match kind {
                     TaskKind::Install => "install",
                     TaskKind::Update => "upgrade",
-                    TaskKind::Uninstall => "uninstall",
+                    TaskKind::Uninstall | TaskKind::ForceUninstall => "uninstall",
                 }
                 .to_string(),
                 "--id".to_string(),
@@ -340,7 +340,7 @@ fn build_args(
             match kind {
                 TaskKind::Install => "install",
                 TaskKind::Update => "update",
-                TaskKind::Uninstall => "uninstall",
+                TaskKind::Uninstall | TaskKind::ForceUninstall => "uninstall",
             }
             .to_string(),
             package_id.to_string(),
@@ -350,7 +350,7 @@ fn build_args(
                 match kind {
                     TaskKind::Install => "install",
                     TaskKind::Update => "upgrade",
-                    TaskKind::Uninstall => "uninstall",
+                    TaskKind::Uninstall | TaskKind::ForceUninstall => "uninstall",
                 }
                 .to_string(),
                 package_id.to_string(),
@@ -378,12 +378,46 @@ pub fn execute_package_local(
     on_pid: &mut dyn FnMut(u32),
     on_progress: &mut dyn FnMut(ProgressSnapshot),
 ) -> Result<()> {
-    if !is_safe_package_id(package_id) {
+    let id_ok = match kind {
+        TaskKind::Uninstall | TaskKind::ForceUninstall => is_safe_uninstall_id(package_id),
+        TaskKind::Install | TaskKind::Update => is_safe_package_id(package_id),
+    };
+    if !id_ok {
         return Err(ParcelError::InvalidPackageId(package_id.to_string()));
     }
-    let exe = locate_executable(manager).ok_or(ParcelError::ManagerUnavailable {
-        manager: manager.display_label(),
-    })?;
+
+    // Force Uninstall bypasses package managers completely and removes files, registry
+    // entries, and leftovers safely.
+    if kind == TaskKind::ForceUninstall {
+        return crate::uninstaller::force_uninstall_app(package_id, on_progress);
+    }
+
+    // For unmanaged MSIX\ entries, jump straight to native Remove-AppxPackage.
+    if kind == TaskKind::Uninstall && package_id.to_ascii_uppercase().starts_with("MSIX\\") {
+        return crate::uninstaller::uninstall_via_system_fallbacks(
+            package_id,
+            silent,
+            cancel,
+            on_progress,
+        );
+    }
+
+    let exe = match locate_executable(manager) {
+        Some(path) => path,
+        None if kind == TaskKind::Uninstall => {
+            return crate::uninstaller::uninstall_via_system_fallbacks(
+                package_id,
+                silent,
+                cancel,
+                on_progress,
+            );
+        }
+        None => {
+            return Err(ParcelError::ManagerUnavailable {
+                manager: manager.display_label(),
+            });
+        }
+    };
     let args = build_args(manager, kind, package_id, silent);
 
     let mut tracker = ProgressTracker::new();
@@ -563,6 +597,30 @@ pub fn execute_package_local(
             message: format!("{message} — {hint}"),
         });
     }
+    // For ANY failed Uninstall (especially unmanaged ARP/Steam/legacy/broken installers),
+    // automatically fall back to our multi-tier Windows registry/MSI/MSIX uninstaller.
+    if kind == TaskKind::Uninstall {
+        logger::warn(&format!(
+            "{} uninstall failed for {package_id} (code {code}); trying system fallback uninstallers",
+            manager.display_label()
+        ));
+        if let Ok(()) = crate::uninstaller::uninstall_via_system_fallbacks(
+            package_id,
+            silent,
+            cancel,
+            on_progress,
+        ) {
+            on_progress(ProgressSnapshot {
+                percent: Some(100.0),
+                speed_bps: None,
+                eta_secs: Some(0),
+                elapsed_secs: tracker.heartbeat(Instant::now()).elapsed_secs,
+                stage: "Done".into(),
+            });
+            return Ok(());
+        }
+    }
+
     Err(ParcelError::ProcessFailed { code, message })
 }
 
@@ -807,7 +865,7 @@ pub fn execute_package_smart(
     }
 
     let kind = cmd.kind;
-    let reopen_paths = if matches!(kind, TaskKind::Update | TaskKind::Uninstall) {
+    let reopen_paths = if matches!(kind, TaskKind::Update | TaskKind::Uninstall | TaskKind::ForceUninstall) {
         let closed = close_running_instances_for(cmd.package_id);
         if !closed.is_empty() {
             on_progress(ProgressSnapshot::initial("Closed running app…"));
@@ -1142,6 +1200,10 @@ Get-ItemProperty $roots | Where-Object { $_.DisplayName -and $_.DisplayIcon } | 
     let mut batch: Vec<(String, String, PathBuf)> = Vec::new();
     for (key, _name) in todo {
         if let Some(src_path) = icon_map.get(&key) {
+            // Security audit hardening: reject delimiter/control chars before writing batch list.
+            if src_path.contains(['|', '\r', '\n', '\0']) {
+                continue;
+            }
             let dest = cache_dir.join(format!("{key}.png"));
             batch.push((key, src_path.clone(), dest));
         }
@@ -1192,6 +1254,144 @@ Get-Content -LiteralPath $list -Encoding UTF8 | ForEach-Object {\
 #[must_use]
 pub fn extract_local_app_icons(_targets: &[(String, String)]) -> Vec<(String, PathBuf)> {
     Vec::new()
+}
+
+/// Launch an installed application directly from `allgetgpui` without elevating it.
+///
+/// **Security invariants:**
+/// - Hard-blocks launching if `allgetgpui` itself is running elevated.
+/// - Zero user input interpolated into PowerShell scripts; uses `Command::arg` directly.
+#[cfg(target_os = "windows")]
+pub fn launch_installed_app(name: &str, package_id: &str) -> Result<()> {
+    if crate::elevation::is_process_elevated() {
+        logger::warn(&format!(
+            "Refusing to launch app while elevated: {name} ({package_id})"
+        ));
+        return Err(ParcelError::Helper(
+            "Refusing to launch user apps with Administrator privileges.".into(),
+        ));
+    }
+
+    let name_key = crate::dedup::canonical_app_key(name, package_id);
+    let tail_raw = package_id
+        .rsplit(['.', '\\', '/'])
+        .next()
+        .unwrap_or(package_id);
+    let tail_key = normalize_proc_token(tail_raw);
+
+    // 1. Check Windows Start Apps (`Get-StartApps`) — covers desktop shortcuts AND MSIX/Store apps.
+    const START_APPS_SCRIPT: &str = "\
+$ErrorActionPreference='SilentlyContinue';\
+Get-StartApps | ForEach-Object { \"$($_.Name)|$($_.AppID)\" }";
+
+    if let Ok(output) = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", START_APPS_SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        let mut best: Option<(u8, usize, String)> = None;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some((disp, app_id)) = line.split_once('|') else {
+                continue;
+            };
+            let app_id = app_id.trim();
+            if app_id.is_empty() || app_id.contains(['\r', '\n', '\0']) {
+                continue;
+            }
+            let disp_key = normalize_proc_token(disp);
+            let disp_lower = disp.trim().to_ascii_lowercase();
+            let name_lower = name.trim().to_ascii_lowercase();
+            let rank = if disp_lower == name_lower || disp_key == name_key.as_ref() {
+                Some(0u8)
+            } else if tail_key.len() >= 4 && disp_key == tail_key {
+                Some(1u8)
+            } else if name_key.len() >= 5 && disp_key.contains(name_key.as_ref()) {
+                Some(2u8)
+            } else if tail_key.len() >= 5 && disp_key.contains(&tail_key) {
+                Some(3u8)
+            } else {
+                None
+            };
+            if let Some(tier) = rank {
+                let candidate = (tier, disp.len(), app_id.to_string());
+                if best
+                    .as_ref()
+                    .is_none_or(|b| (candidate.0, candidate.1) < (b.0, b.1))
+                {
+                    best = Some(candidate);
+                }
+            }
+        }
+
+        if let Some((_, _, app_id)) = best {
+            logger::info(&format!(
+                "Launching app unelevated via AppsFolder: {name} -> {app_id}"
+            ));
+            Command::new("explorer.exe")
+                .arg(format!("shell:AppsFolder\\{app_id}"))
+                .spawn()?;
+            return Ok(());
+        }
+    }
+
+    // 2. Fallback: look up `DisplayIcon` executable in Uninstall registry keys.
+    const REG_SCRIPT: &str = "\
+$ErrorActionPreference='SilentlyContinue';\
+$roots=@('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*');\
+Get-ItemProperty $roots | Where-Object { $_.DisplayName -and $_.DisplayIcon } | ForEach-Object { \"$($_.DisplayName)|$($_.DisplayIcon)\" }";
+
+    if let Ok(output) = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", REG_SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some((disp, raw_icon)) = line.split_once('|') else {
+                continue;
+            };
+            let disp_key = crate::dedup::canonical_app_key(disp, disp);
+            if disp_key.as_ref() != name_key.as_ref() {
+                continue;
+            }
+            let exe = raw_icon
+                .trim()
+                .trim_matches('"')
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            let lower_exe = exe.to_ascii_lowercase();
+            let path = PathBuf::from(exe);
+            if lower_exe.ends_with(".exe")
+                && !lower_exe.contains("unins")
+                && !lower_exe.ends_with("setup.exe")
+                && path.is_file()
+            {
+                logger::info(&format!(
+                    "Launching app unelevated via exe: {name} -> {}",
+                    path.display()
+                ));
+                Command::new(&path).spawn()?;
+                return Ok(());
+            }
+        }
+    }
+
+    Err(ParcelError::Helper(format!(
+        "No launchable shortcut or executable found for “{name}” (it may be a CLI tool or runtime)."
+    )))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn launch_installed_app(name: &str, _package_id: &str) -> Result<()> {
+    Err(ParcelError::Helper(format!(
+        "Launching “{name}” is only supported on Windows."
+    )))
 }
 
 fn fetch_one_metadata(

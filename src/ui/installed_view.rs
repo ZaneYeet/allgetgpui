@@ -550,7 +550,7 @@ pub fn render_installed_view(
                                         .child(div().w(rems(9.0)).flex_shrink_0().child("Manager"))
                                         .child(
                                             div()
-                                                .w(rems(7.0))
+                                                .w(rems(11.5))
                                                 .flex_shrink_0()
                                                 .text_right()
                                                 .child("Action"),
@@ -671,11 +671,33 @@ pub fn render_installed_view(
                                                 .child(source_tag(mgr)),
                                         )
                                         .child(
-                                            div()
-                                                .w(rems(7.0))
+                                            h_flex()
+                                                .w(rems(11.5))
                                                 .flex_shrink_0()
-                                                .flex()
+                                                .gap_1()
                                                 .justify_end()
+                                                .items_center()
+                                                .child({
+                                                    let open_name = name.clone();
+                                                    let open_id = id.clone();
+                                                    Button::new(SharedString::from(format!(
+                                                        "open-inst:{}:{id}",
+                                                        mgr.as_str()
+                                                    )))
+                                                    .outline()
+                                                    .small()
+                                                    .label("Open")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_installed_app(
+                                                                open_name.clone(),
+                                                                open_id.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                })
                                                 .child(
                                                     Button::new(SharedString::from(format!(
                                                         "uninst:{}:{id}",
@@ -688,10 +710,17 @@ pub fn render_installed_view(
                                                     .on_click(move |_, window, cx| {
                                                         let title =
                                                             format!("Uninstall “{name}”?");
-                                                        let desc = format!(
-                                                            "This will remove {id} using {}.",
-                                                            mgr.display_label()
-                                                        );
+                                                        let desc = if is_unmanaged {
+                                                            format!(
+                                                                "Removes {id} via {} and automatically falls back to MSIX/AppX, MSI, or registry uninstallers if needed.",
+                                                                mgr.display_label()
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "This will remove {id} using {}.",
+                                                                mgr.display_label()
+                                                            )
+                                                        };
                                                         let weak_ok = weak.clone();
                                                         let id_ok = id.clone();
                                                         let name_ok = name.clone();
@@ -736,7 +765,76 @@ pub fn render_installed_view(
                                                             },
                                                         );
                                                     }),
-                                                ),
+                                                )
+                                                .when(is_unmanaged, |h| {
+                                                    let weak_force = cx.entity().downgrade();
+                                                    let id_f = entry.id.clone();
+                                                    let name_f = entry.name.clone();
+                                                    h.child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "force-uninst:{}:{id_f}",
+                                                            mgr.as_str()
+                                                        )))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .tooltip("Force uninstall (removes folder, registry entry & leftovers even without an installer)")
+                                                        .icon(
+                                                            Icon::new(LucideIcon::Zap)
+                                                                .xsmall(),
+                                                        )
+                                                        .on_click(move |_, window, cx| {
+                                                            let title = format!(
+                                                                "Force uninstall “{name_f}”?"
+                                                            );
+                                                            let desc = format!(
+                                                                "Use this if “{name_f}” has no installer or its uninstaller is broken.\n\nThis will stop matching processes, safely delete its install folder (if verified), remove its Uninstall registry entry, and scan for leftovers."
+                                                            );
+                                                            let weak_ok = weak_force.clone();
+                                                            let id_ok = id_f.clone();
+                                                            let name_ok = name_f.clone();
+                                                            window.open_alert_dialog(
+                                                                cx,
+                                                                move |alert, _, _| {
+                                                                    let weak_inner = weak_ok.clone();
+                                                                    let id_inner = id_ok.clone();
+                                                                    let name_inner = name_ok.clone();
+                                                                    alert
+                                                                        .title(title.clone())
+                                                                        .description(desc.clone())
+                                                                        .confirm()
+                                                                        .ok_text("Force remove")
+                                                                        .ok_variant(
+                                                                            ButtonVariant::Danger,
+                                                                        )
+                                                                        .on_ok(
+                                                                            move |_, window, cx| {
+                                                                                let _ = weak_inner.update(
+                                                                                    cx,
+                                                                                    |this, cx| {
+                                                                                        this.deep_clean_pending.push((
+                                                                                            name_inner.as_ref().to_string(),
+                                                                                            id_inner.as_ref().to_string(),
+                                                                                        ));
+                                                                                        this.enqueue_task(
+                                                                                            TaskKind::ForceUninstall,
+                                                                                            mgr,
+                                                                                            id_inner.clone(),
+                                                                                            name_inner.clone(),
+                                                                                            None,
+                                                                                            false,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                                true
+                                                                            },
+                                                                        )
+                                                                },
+                                                            );
+                                                        }),
+                                                    )
+                                                }),
                                         )
                                 })),
                         )
