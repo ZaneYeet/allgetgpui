@@ -370,13 +370,44 @@ pub fn render_settings_view(
                                                 .text_xs()
                                                 .text_color(muted_fg)
                                                 .child(format!(
-                                                    "Current memory footprint: {:.1} MB Working Set",
-                                                    app.ram_mb
+                                                    "Current memory footprint: {:.1} MB Working Set  ·  v{}",
+                                                    app.ram_mb,
+                                                    env!("CARGO_PKG_VERSION")
                                                 )),
                                         )
                                         .child(
                                             h_flex()
                                                 .gap_2()
+                                                .child(if let Some(info) = &app.available_self_update {
+                                                    Button::new("install-self-update")
+                                                        .primary()
+                                                        .small()
+                                                        .label(if app.installing_self_update {
+                                                            "Downloading…".to_string()
+                                                        } else {
+                                                            format!("Update to v{}", info.version)
+                                                        })
+                                                        .loading(app.installing_self_update)
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.install_self_update(window, cx);
+                                                        }))
+                                                        .into_any_element()
+                                                } else {
+                                                    Button::new("check-self-update")
+                                                        .outline()
+                                                        .small()
+                                                        .icon(Icon::new(LucideIcon::Download).xsmall())
+                                                        .label(if app.checking_self_update {
+                                                            "Checking…"
+                                                        } else {
+                                                            "Check app update"
+                                                        })
+                                                        .loading(app.checking_self_update)
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.check_for_self_update(window, cx);
+                                                        }))
+                                                        .into_any_element()
+                                                })
                                                 .child(
                                                     Button::new("open-log-file")
                                                         .ghost()

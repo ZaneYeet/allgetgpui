@@ -744,7 +744,7 @@ pub fn is_package_open_in_foreground(_package_id: &str) -> bool {
 /// Find and close running instances matching `package_id`, returning their unique executable
 /// paths so updates can seamlessly reopen them afterward.
 #[cfg(target_os = "windows")]
-fn close_running_instances_for(package_id: &str) -> Vec<PathBuf> {
+pub(crate) fn close_running_instances_for(package_id: &str) -> Vec<PathBuf> {
     let tokens = package_process_tokens(package_id);
     if tokens.is_empty() {
         return Vec::new();
@@ -818,9 +818,79 @@ fn close_running_instances_for(package_id: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn close_running_instances_for(_package_id: &str) -> Vec<PathBuf> {
+pub(crate) fn close_running_instances_for(_package_id: &str) -> Vec<PathBuf> {
     Vec::new()
 }
+
+/// Stop every running process whose executable resides inside `dir` (except self and
+/// protected Windows system processes). Used right before force-removing `InstallLocation`.
+#[cfg(target_os = "windows")]
+pub(crate) fn close_processes_in_dir(dir: &std::path::Path) {
+    let dir_prefix = dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    if dir_prefix.len() < 8 {
+        return;
+    }
+    let dir_prefix = format!("{dir_prefix}\\");
+    const SCRIPT: &str = "Get-Process | Where-Object { $_.Path } | ForEach-Object { \"$($_.Id)|$($_.ProcessName)|$($_.Path)\" }";
+    let Ok(output) = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    let self_pid = std::process::id();
+    let mut pids = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.splitn(3, '|');
+        let (Some(pid_str), Some(name), Some(path_str)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let norm_name = normalize_proc_token(name.trim());
+        if PROTECTED_PROCESSES.contains(&norm_name.as_str()) {
+            continue;
+        }
+        if path_str.trim().to_ascii_lowercase().starts_with(&dir_prefix) {
+            logger::info(&format!(
+                "Force-closing process in install dir: {} (PID {pid})",
+                name.trim()
+            ));
+            let _ = hidden_command("taskkill.exe")
+                .args(["/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            pids.push(pid);
+        }
+    }
+    if !pids.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        for pid in pids {
+            let _ = hidden_command("taskkill.exe")
+                .args(["/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn close_processes_in_dir(_dir: &std::path::Path) {}
 
 /// Reopen executables that were closed prior to an update.
 ///
@@ -1392,6 +1462,140 @@ pub fn launch_installed_app(name: &str, _package_id: &str) -> Result<()> {
     Err(ParcelError::Helper(format!(
         "Launching “{name}” is only supported on Windows."
     )))
+}
+
+/// Newer release metadata fetched from `ZaneYeet/allgetgpui` GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfUpdateInfo {
+    pub version: String,
+    pub download_url: String,
+}
+
+fn parse_semver_triple(v: &str) -> (u64, u64, u64) {
+    let mut parts = v
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['.', '-', '+'])
+        .filter_map(|p| p.parse::<u64>().ok());
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// Check GitHub Releases (`ZaneYeet/allgetgpui`) for a newer version than `CARGO_PKG_VERSION`.
+#[must_use]
+pub fn check_self_update() -> Option<SelfUpdateInfo> {
+    const API_URL: &str = "https://api.github.com/repos/ZaneYeet/allgetgpui/releases/latest";
+    const ALLOWED_PREFIX: &str =
+        "https://github.com/ZaneYeet/allgetgpui/releases/download/";
+
+    let output = hidden_command("curl.exe")
+        .args([
+            "-s",
+            "-L",
+            "--max-time",
+            "8",
+            "-H",
+            "User-Agent: allgetgpui",
+            "-H",
+            "Accept: application/vnd.github+json",
+            API_URL,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let tag = json.get("tag_name")?.as_str()?;
+    let remote_ver = tag.trim().trim_start_matches(['v', 'V']);
+    let current_ver = env!("CARGO_PKG_VERSION");
+
+    if parse_semver_triple(remote_ver) <= parse_semver_triple(current_ver) {
+        return None;
+    }
+
+    let assets = json.get("assets")?.as_array()?;
+    let installer = assets.iter().find(|a| {
+        a.get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("allgetgpui-installer.exe"))
+    })?;
+    let url = installer.get("browser_download_url")?.as_str()?;
+    if !url.starts_with(ALLOWED_PREFIX) {
+        return None;
+    }
+
+    Some(SelfUpdateInfo {
+        version: remote_ver.to_string(),
+        download_url: url.to_string(),
+    })
+}
+
+/// Download the verified GitHub Release installer (`https://github.com/ZaneYeet/allgetgpui/releases/download/...`)
+/// and launch it silently (`/S`) to update `allgetgpui` in place.
+pub fn download_and_run_self_update(info: &SelfUpdateInfo) -> Result<()> {
+    const ALLOWED_PREFIX: &str =
+        "https://github.com/ZaneYeet/allgetgpui/releases/download/";
+    if !info.download_url.starts_with(ALLOWED_PREFIX) {
+        return Err(ParcelError::Helper(
+            "Refusing to download self-update from untrusted URL.".into(),
+        ));
+    }
+
+    let Some(dir) = dirs::data_local_dir().map(|d| d.join("allgetgpui").join("updates")) else {
+        return Err(ParcelError::Helper(
+            "Could not resolve local data directory for update.".into(),
+        ));
+    };
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join("allgetgpui-installer.exe");
+    let tmp = dir.join("allgetgpui-installer.exe.tmp");
+
+    let status = hidden_command("curl.exe")
+        .args([
+            "-s",
+            "-L",
+            "--max-time",
+            "60",
+            "-o",
+        ])
+        .arg(&tmp)
+        .arg(&info.download_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ParcelError::Helper("Failed to download self-update installer.".into()));
+    }
+
+    // Verify minimum size and Windows PE `MZ` header before executing.
+    let bytes = std::fs::read(&tmp)?;
+    if bytes.len() < 4096 || bytes[0] != 0x4D || bytes[1] != 0x5A {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ParcelError::Helper(
+            "Downloaded self-update installer is invalid or corrupted.".into(),
+        ));
+    }
+    let _ = std::fs::remove_file(&dest);
+    std::fs::rename(&tmp, &dest)?;
+
+    logger::info(&format!(
+        "Launching self-update installer for v{}: {}",
+        info.version,
+        dest.display()
+    ));
+    Command::new(&dest).arg("/S").spawn()?;
+    Ok(())
 }
 
 fn fetch_one_metadata(

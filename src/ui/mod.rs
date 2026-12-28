@@ -37,7 +37,8 @@ use crate::cache;
 use crate::dedup::deduplicate_search_results;
 use crate::elevation::ElevatedSession;
 use crate::engine::{
-    PackageCommand, detect_managers, execute_package_smart, extract_local_app_icons,
+    PackageCommand, SelfUpdateInfo, check_self_update, detect_managers,
+    download_and_run_self_update, execute_package_smart, extract_local_app_icons,
     fetch_package_metadata_parallel, icons_cache_dir, install_package_manager,
     is_package_open_in_foreground, launch_installed_app, scan_installed_and_updates,
     search_all_streaming,
@@ -233,10 +234,14 @@ pub struct ParcelApp {
     pub ram_mb: f32,
     pub net_speed_bps: f64,
     pub autostart_enabled: bool,
+    pub available_self_update: Option<SelfUpdateInfo>,
+    pub checking_self_update: bool,
+    pub installing_self_update: bool,
 
     // Lifetime guards
     _auto_update_task: Task<()>,
     _deferred_update_task: Task<()>,
+    _self_update_task: Task<()>,
     _ram_task: Task<()>,
     _net_speed_task: Task<()>,
     _tray_task: Task<()>,
@@ -376,6 +381,45 @@ impl ParcelApp {
                 if !alive {
                     break;
                 }
+            }
+        });
+
+        // One-shot background check for a newer `allgetgpui` release on GitHub (~20s after launch).
+        let _self_update_task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(20))
+                .await;
+            let update = cx
+                .background_spawn(async move { check_self_update() })
+                .await;
+            if let Some(info) = update {
+                let _ = this.update_in(cx, |state, window, cx| {
+                    let ver = info.version.clone();
+                    state.available_self_update = Some(info);
+                    let weak_upd = cx.entity().downgrade();
+                    window.push_notification(
+                        Notification::info(format!("allgetgpui v{ver} is available"))
+                            .message("A newer release is ready on GitHub.")
+                            .delivery(NotificationDelivery::InAppAndSystem)
+                            .autohide(false)
+                            .action(move |_, _, _| {
+                                Button::new("notif-self-update")
+                                    .primary()
+                                    .small()
+                                    .label("Update now")
+                                    .on_click({
+                                        let wb = weak_upd.clone();
+                                        move |_, window, cx| {
+                                            let _ = wb.update(cx, |this, cx| {
+                                                this.install_self_update(window, cx);
+                                            });
+                                        }
+                                    })
+                            }),
+                        cx,
+                    );
+                    cx.notify();
+                });
             }
         });
 
@@ -580,8 +624,12 @@ impl ParcelApp {
             ram_mb: working_set_mb(),
             net_speed_bps: 0.0,
             autostart_enabled: is_autostart_enabled(),
+            available_self_update: None,
+            checking_self_update: false,
+            installing_self_update: false,
             _auto_update_task,
             _deferred_update_task,
+            _self_update_task,
             _ram_task,
             _net_speed_task,
             _tray_task,
@@ -1675,6 +1723,83 @@ impl ParcelApp {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    pub fn check_for_self_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking_self_update {
+            return;
+        }
+        self.checking_self_update = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let update = cx
+                .background_spawn(async move { check_self_update() })
+                .await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                state.checking_self_update = false;
+                match update {
+                    Some(info) => {
+                        let ver = info.version.clone();
+                        state.available_self_update = Some(info);
+                        window.push_notification(
+                            Notification::success(format!("Update found: v{ver}"))
+                                .message("Click Update now in Settings to install from GitHub."),
+                            cx,
+                        );
+                    }
+                    None => {
+                        state.available_self_update = None;
+                        window.push_notification(
+                            Notification::info("You're up to date").message(format!(
+                                "allgetgpui v{} is the latest GitHub release.",
+                                env!("CARGO_PKG_VERSION")
+                            )),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_self_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(info) = self.available_self_update.clone() else {
+            return;
+        };
+        if self.installing_self_update {
+            return;
+        }
+        self.installing_self_update = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { download_and_run_self_update(&info) })
+                .await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                state.installing_self_update = false;
+                match res {
+                    Ok(()) => {
+                        logger::info("Self-update installer launched; exiting current instance");
+                        state.elevated.shutdown();
+                        tray::remove_tray();
+                        cx.quit();
+                        std::process::exit(0);
+                    }
+                    Err(err) => {
+                        window.push_notification(
+                            Notification::error("Self-update failed").message(err.to_string()),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

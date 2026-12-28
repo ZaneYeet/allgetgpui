@@ -590,6 +590,41 @@ pub fn scan_leftovers(targets: &[(String, String)]) -> Vec<LeftoverItem> {
     results
 }
 
+/// Remove a directory tree, clearing read-only/system/hidden attributes and retrying
+/// once if Windows returns `os error 5` (`ERROR_ACCESS_DENIED`).
+fn remove_dir_all_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(first_err) if first_err.raw_os_error() == Some(5) || first_err.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                // Clear read-only/system/hidden attributes on the folder itself and children
+                // using direct argv (no shell interpolation).
+                let target_glob = path.join("*");
+                let _ = Command::new("attrib.exe")
+                    .args(["-R", "-S", "-H"])
+                    .arg(path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+                let _ = Command::new("attrib.exe")
+                    .args(["-R", "-S", "-H", "/S", "/D"])
+                    .arg(&target_glob)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            std::fs::remove_dir_all(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Remove only user-selected leftover folders and registry keys, enforcing strict
 /// allowlist + anti-traversal + anti-reparse-point safety checks.
 pub fn delete_leftovers(items: &[LeftoverItem]) -> (usize, Vec<String>) {
@@ -606,8 +641,14 @@ pub fn delete_leftovers(items: &[LeftoverItem]) -> (usize, Vec<String>) {
                     continue;
                 }
                 if p.is_dir() {
-                    match std::fs::remove_dir_all(p) {
+                    match remove_dir_all_clearing_readonly(p) {
                         Ok(()) => removed += 1,
+                        Err(err) if err.raw_os_error() == Some(5) || err.kind() == std::io::ErrorKind::PermissionDenied => {
+                            errors.push(format!(
+                                "Folder {} (access denied — close the app or remove manually as admin)",
+                                item.path
+                            ));
+                        }
                         Err(err) => errors.push(format!("Folder {}: {err}", item.path)),
                     }
                 }
@@ -1198,6 +1239,10 @@ pub fn force_uninstall_app(
     let mut actions = 0usize;
     let mut errors = Vec::new();
 
+    // Step 0: Stop ALL running processes matching this package before touching any files.
+    on_progress(ProgressSnapshot::initial("Stopping running processes…"));
+    let _ = crate::engine::close_running_instances_for(package_id);
+
     if package_id.to_ascii_uppercase().starts_with("MSIX\\") {
         on_progress(ProgressSnapshot::initial("Force removing MSIX/AppX…"));
         match uninstall_msix_package(package_id) {
@@ -1207,13 +1252,20 @@ pub fn force_uninstall_app(
     }
 
     if let Some(info) = find_registry_uninstall_entry(package_id) {
-        // Step 1: Delete validated InstallLocation folder.
+        // Step 1: Stop any remaining process running from InstallLocation, then delete it.
         if let Some(loc) = info.install_location.as_deref() {
             if let Some(safe_dir) = is_safe_install_location(loc) {
+                crate::engine::close_processes_in_dir(&safe_dir);
                 on_progress(ProgressSnapshot::initial("Removing install folder…"));
                 logger::info(&format!("Force uninstall removing folder: {}", safe_dir.display()));
-                match std::fs::remove_dir_all(&safe_dir) {
+                match remove_dir_all_clearing_readonly(&safe_dir) {
                     Ok(()) => actions += 1,
+                    Err(err) if err.raw_os_error() == Some(5) || err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        errors.push(format!(
+                            "Folder {} (access denied — close remaining app processes or run as admin)",
+                            safe_dir.display()
+                        ));
+                    }
                     Err(err) => errors.push(format!("Folder {}: {err}", safe_dir.display())),
                 }
             } else {
