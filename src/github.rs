@@ -22,8 +22,6 @@ use crate::progress::ProgressSnapshot;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const DOWNLOAD_PREFIX: &str = "https://github.com/";
-
 /// A tracked GitHub Release app installed via `allgetgpui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubApp {
@@ -324,7 +322,11 @@ fn fetch_latest_windows_release_web(slug: &str) -> Option<GitHubRelease> {
         return None;
     }
 
-    let assets_url = format!("https://github.com/{slug}/releases/expanded_assets/{tag}");
+    // Use the canonical owner/repo casing returned by GitHub's Location redirect header
+    // (e.g. `zaneyeet/allgetgpui` -> `ZaneYeet/allgetgpui`) so href matching always succeeds.
+    let canonical_slug = parse_github_repo_slug(location).unwrap_or_else(|| slug.to_string());
+
+    let assets_url = format!("https://github.com/{canonical_slug}/releases/expanded_assets/{tag}");
     let body_out = hidden_cmd("curl.exe")
         .args(["-s", "-L", "--max-time", "8", "-H", "User-Agent: allgetgpui", &assets_url])
         .stdout(Stdio::piped())
@@ -335,24 +337,26 @@ fn fetch_latest_windows_release_web(slug: &str) -> Option<GitHubRelease> {
         return None;
     }
     let html = String::from_utf8_lossy(&body_out.stdout);
-    let href_needle = format!("/{slug}/releases/download/{tag}/");
+    let html_lower = html.to_ascii_lowercase();
+    let href_needle = format!("/{canonical_slug}/releases/download/{tag}/").to_ascii_lowercase();
 
     let mut best: Option<(i32, String, String)> = None;
-    let mut rest = html.as_ref();
-    while let Some(pos) = rest.find(&href_needle) {
-        let after = &rest[pos + href_needle.len()..];
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = html_lower[search_from..].find(&href_needle) {
+        let start = search_from + rel_pos + href_needle.len();
+        let after = &html[start..];
         let end = after
             .find(|c: char| matches!(c, '"' | '\'' | '?' | '#' | ' ' | '<'))
             .unwrap_or(after.len());
         let name = &after[..end];
-        rest = &after[end..];
+        search_from = start + end;
         if name.is_empty() || name.contains('/') {
             continue;
         }
         let Some(score) = score_windows_asset(name) else {
             continue;
         };
-        let dl_url = format!("https://github.com/{slug}/releases/download/{tag}/{name}");
+        let dl_url = format!("https://github.com/{canonical_slug}/releases/download/{tag}/{name}");
         if best.as_ref().is_none_or(|b| score > b.0) {
             best = Some((score, name.to_string(), dl_url));
         }
@@ -360,7 +364,7 @@ fn fetch_latest_windows_release_web(slug: &str) -> Option<GitHubRelease> {
 
     let (_, asset_name, download_url) = best?;
     Some(GitHubRelease {
-        repo: slug.to_string(),
+        repo: canonical_slug,
         tag: tag.to_string(),
         asset_name,
         download_url,

@@ -13,13 +13,13 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("allgetgpui Installer")]
 [assembly: AssemblyDescription("Custom installer for allgetgpui — fast Rust + GPUI Windows package manager")]
 [assembly: AssemblyProduct("allgetgpui")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
 
 internal static class Program
 {
     private const string AppName = "allgetgpui";
-    private const string AppVersion = "1.0.1";
+    private const string AppVersion = "1.0.2";
     private const string ExeName = "allgetgpui.exe";
     private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\allgetgpui";
