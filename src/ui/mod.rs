@@ -2006,6 +2006,7 @@ impl ParcelApp {
                         logger::info("Self-update installer launched; exiting current instance");
                         state.elevated.shutdown();
                         tray::remove_tray();
+                        std::thread::sleep(Duration::from_millis(250));
                         cx.quit();
                         std::process::exit(0);
                     }

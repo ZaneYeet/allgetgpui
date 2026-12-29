@@ -339,6 +339,16 @@ impl AppSettings {
     }
 }
 
+/// Return `true` when an entry refers to `allgetgpui` itself (tracked via Settings self-update).
+#[must_use]
+pub fn is_self_app(name: &str, id: &str) -> bool {
+    let n = name.trim();
+    let i = id.trim();
+    n.eq_ignore_ascii_case("allgetgpui")
+        || i.eq_ignore_ascii_case("zaneyeet/allgetgpui")
+        || i.eq_ignore_ascii_case("zaneyeet.allgetgpui")
+}
+
 /// Check that a package ID contains only safe identifier characters before passing to a CLI.
 ///
 /// Arguments are always passed directly via `Command::arg` (never through `cmd.exe`),

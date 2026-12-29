@@ -610,6 +610,18 @@ pub fn link_existing_app_to_github(
             "Invalid GitHub repo (use owner/repo or https://github.com/owner/repo): {repo_input}"
         )));
     };
+    // `allgetgpui` itself is tracked via the Settings self-update backend, never in `github_apps.json`.
+    if crate::model::is_self_app(app_name, &slug) {
+        logger::info("Skipping github_apps.json for self-app allgetgpui (tracked via Settings self-update)");
+        return Ok(GitHubApp {
+            repo: "ZaneYeet/allgetgpui".to_string(),
+            name: "allgetgpui".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            asset_name: "allgetgpui-installer.exe".to_string(),
+            install_dir: None,
+            etag: None,
+        });
+    }
     let Some(rel) = fetch_latest_windows_release(&slug, None) else {
         return Err(ParcelError::Helper(format!(
             "Could not find a Windows release asset (.exe/.msi/.zip) on {slug}."

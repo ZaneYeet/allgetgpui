@@ -13,13 +13,13 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("allgetgpui Installer")]
 [assembly: AssemblyDescription("Custom installer for allgetgpui — fast Rust + GPUI Windows package manager")]
 [assembly: AssemblyProduct("allgetgpui")]
-[assembly: AssemblyVersion("1.0.5.0")]
-[assembly: AssemblyFileVersion("1.0.5.0")]
+[assembly: AssemblyVersion("1.0.6.0")]
+[assembly: AssemblyFileVersion("1.0.6.0")]
 
 internal static class Program
 {
     private const string AppName = "allgetgpui";
-    private const string AppVersion = "1.0.5";
+    private const string AppVersion = "1.0.6";
     private const string ExeName = "allgetgpui.exe";
     private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\allgetgpui";
@@ -49,16 +49,23 @@ internal static class Program
                 ApplyPostInstallOptions(true, true, true, false);
                 if (launchFg || launchMin)
                 {
+                    // Ensure previous instance mutex is fully released before relaunching.
+                    Thread.Sleep(700);
                     string exe = GetTargetExe();
                     if (File.Exists(exe))
                     {
-                        Process.Start(new ProcessStartInfo
+                        try
                         {
-                            FileName = exe,
-                            Arguments = launchMin && !launchFg ? "--minimized" : "",
-                            WorkingDirectory = GetInstallDir(),
-                            UseShellExecute = true
-                        });
+                            ProcessStartInfo psi = new ProcessStartInfo
+                            {
+                                FileName = exe,
+                                Arguments = launchMin && !launchFg ? "--minimized" : "",
+                                WorkingDirectory = GetInstallDir(),
+                                UseShellExecute = true
+                            };
+                            Process.Start(psi);
+                        }
+                        catch { }
                     }
                 }
                 return 0;

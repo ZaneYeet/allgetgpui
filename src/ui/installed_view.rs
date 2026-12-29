@@ -12,7 +12,8 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -618,8 +619,9 @@ pub fn render_installed_view(
                                     let mgr = entry.manager;
                                     let is_selected =
                                         app.installed_selected.contains(&(mgr, id.clone()));
+                                    let is_self = crate::model::is_self_app(&name, &id);
                                     let is_game = categorize_app(entry) == AppCategory::Games;
-                                    let is_unmanaged = !is_package_manager_managed(entry);
+                                    let is_unmanaged = !is_self && !is_package_manager_managed(entry);
                                     let row_id = ElementId::from(SharedString::from(format!(
                                         "inst:{}:{id}",
                                         mgr.as_str()
@@ -678,6 +680,13 @@ pub fn render_installed_view(
                                                                     entry.name.as_ref().to_string(),
                                                                 )),
                                                         )
+                                                        .when(is_self, |this| {
+                                                            this.child(
+                                                                Tag::primary()
+                                                                    .small()
+                                                                    .child("Self-update"),
+                                                            )
+                                                        })
                                                         .when(is_game, |this| {
                                                             this.child(
                                                                 Tag::primary()
@@ -728,7 +737,7 @@ pub fn render_installed_view(
                                                 .gap_1()
                                                 .justify_end()
                                                 .items_center()
-                                                .when(mgr != PackageManager::GitHub, |h| {
+                                                .when(mgr != PackageManager::GitHub && !is_self, |h| {
                                                     let lnk_name = name.as_ref().to_string();
                                                     let lnk_ver = entry.version.as_ref().to_string();
                                                     h.child(
@@ -773,7 +782,17 @@ pub fn render_installed_view(
                                                         },
                                                     ))
                                                 })
-                                                .child(
+                                                .child(if is_self {
+                                                    Button::new(SharedString::from(format!(
+                                                        "self-uninst:{}:{id}",
+                                                        mgr.as_str()
+                                                    )))
+                                                    .ghost()
+                                                    .small()
+                                                    .disabled(true)
+                                                    .label("Use system uninstaller")
+                                                    .into_any_element()
+                                                } else {
                                                     Button::new(SharedString::from(format!(
                                                         "uninst:{}:{id}",
                                                         mgr.as_str()
@@ -839,8 +858,9 @@ pub fn render_installed_view(
                                                                     })
                                                             },
                                                         );
-                                                    }),
-                                                )
+                                                    })
+                                                    .into_any_element()
+                                                })
                                                 .when(is_unmanaged, |h| {
                                                     let weak_force = cx.entity().downgrade();
                                                     let id_f = entry.id.clone();
