@@ -652,6 +652,62 @@ pub fn link_existing_app_to_github(
     Ok(entry)
 }
 
+/// Update the GitHub repository URL/slug for an already-linked app.
+///
+/// Validates the new repo via GitHub's rate-limit-free web endpoints, preserves
+/// the existing app's version and `install_dir`, and replaces the old entry.
+pub fn update_github_app_link(
+    old_repo: &str,
+    app_name: &str,
+    current_version: &str,
+    new_repo_input: &str,
+) -> Result<GitHubApp> {
+    let Some(new_slug) = parse_github_repo_slug(new_repo_input) else {
+        return Err(ParcelError::InvalidPackageId(format!(
+            "Invalid GitHub repo (use owner/repo or https://github.com/owner/repo): {new_repo_input}"
+        )));
+    };
+    let Some(rel) = fetch_latest_windows_release(&new_slug, None) else {
+        return Err(ParcelError::Helper(format!(
+            "Could not find a Windows release asset (.exe/.msi/.zip) on {new_slug}."
+        )));
+    };
+
+    let mut tracked = load_github_apps();
+    let existing = tracked
+        .iter()
+        .find(|a| a.repo.eq_ignore_ascii_case(old_repo))
+        .cloned();
+    tracked.retain(|a| {
+        !a.repo.eq_ignore_ascii_case(old_repo) && !a.repo.eq_ignore_ascii_case(&new_slug)
+    });
+
+    let clean_ver = current_version.trim();
+    let version = if clean_ver.is_empty() || clean_ver.eq_ignore_ascii_case("unknown") {
+        rel.tag.clone()
+    } else {
+        clean_ver.to_string()
+    };
+
+    let entry = GitHubApp {
+        repo: new_slug.clone(),
+        name: existing
+            .as_ref()
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| app_name.trim().to_string()),
+        version,
+        asset_name: rel.asset_name,
+        install_dir: existing.and_then(|e| e.install_dir),
+        etag: rel.etag,
+    };
+    tracked.push(entry.clone());
+    save_github_apps(&tracked);
+    logger::info(&format!(
+        "Updated GitHub link for “{app_name}”: {old_repo} -> {new_slug}"
+    ));
+    Ok(entry)
+}
+
 /// Remove a tracked GitHub app from `github_apps.json` and delete its portable folder if any.
 pub fn uninstall_github_app(repo: &str) -> Result<()> {
     let mut tracked = load_github_apps();

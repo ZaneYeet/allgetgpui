@@ -347,54 +347,68 @@ pub fn render_installed_view(
                                 ),
                         ),
                 )
-                // Inline bar for linking an already-installed app to a GitHub repo
-                .when_some(app.link_github_target.clone(), |this, (target_name, target_ver)| {
-                    this.child(
-                        h_flex()
-                            .w_full()
-                            .p_2p5()
-                            .gap_2()
-                            .items_center()
-                            .rounded_lg()
-                            .bg(muted.opacity(0.6))
-                            .border_1()
-                            .border_color(border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(fg)
-                                    .flex_shrink_0()
-                                    .child(SharedString::from(format!(
-                                        "Link “{target_name}” ({target_ver}) →"
-                                    ))),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&app.link_github_input).cleanable(true),
+                // Inline bar for linking or editing a GitHub repo link for an installed app
+                .when_some(
+                    app.link_github_target.clone(),
+                    |this, (target_name, target_ver, editing_old)| {
+                        let is_edit = editing_old.is_some();
+                        let label_text = if is_edit {
+                            format!("Edit link for “{target_name}” ({target_ver}) →")
+                        } else {
+                            format!("Link “{target_name}” ({target_ver}) →")
+                        };
+                        let btn_text = if app.is_linking_github {
+                            if is_edit { "Saving…" } else { "Linking…" }
+                        } else if is_edit {
+                            "Save"
+                        } else {
+                            "Link"
+                        };
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .p_2p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded_lg()
+                                .bg(muted.opacity(0.6))
+                                .border_1()
+                                .border_color(border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(fg)
+                                        .flex_shrink_0()
+                                        .child(SharedString::from(label_text)),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&app.link_github_input).cleanable(true),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("link-gh-submit")
+                                        .primary()
+                                        .small()
+                                        .label(btn_text)
+                                        .loading(app.is_linking_github)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_link_github(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("link-gh-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_link_github(cx);
+                                        })),
                                 ),
-                            )
-                            .child(
-                                Button::new("link-gh-submit")
-                                    .primary()
-                                    .small()
-                                    .label(if app.is_linking_github { "Linking…" } else { "Link" })
-                                    .loading(app.is_linking_github)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_link_github(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("link-gh-cancel")
-                                    .ghost()
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_link_github(cx);
-                                    })),
-                            ),
-                    )
-                })
+                        )
+                    },
+                )
                 // BCU-style Deep Clean leftover review panel (skippable in 1 click)
                 .when(app.is_scanning_leftovers || !app.leftover_items.is_empty(), |this| {
                     let selected_leftovers = app
@@ -737,9 +751,11 @@ pub fn render_installed_view(
                                                 .gap_1()
                                                 .justify_end()
                                                 .items_center()
-                                                .when(mgr != PackageManager::GitHub && !is_self, |h| {
+                                                .when(!is_self, |h| {
                                                     let lnk_name = name.as_ref().to_string();
                                                     let lnk_ver = entry.version.as_ref().to_string();
+                                                    let is_gh = mgr == PackageManager::GitHub;
+                                                    let old_repo = entry.id.as_ref().to_string();
                                                     h.child(
                                                         Button::new(SharedString::from(format!(
                                                             "link-gh:{}:{id}",
@@ -747,16 +763,30 @@ pub fn render_installed_view(
                                                         )))
                                                         .ghost()
                                                         .small()
-                                                        .label("Link")
-                                                        .tooltip("Link this app to a GitHub repo for updates")
+                                                        .label(if is_gh { "Edit link" } else { "Link" })
+                                                        .tooltip(if is_gh {
+                                                            "Edit the GitHub repo URL for this app"
+                                                        } else {
+                                                            "Link this app to a GitHub repo for updates"
+                                                        })
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
-                                                                this.begin_link_github(
-                                                                    lnk_name.clone(),
-                                                                    lnk_ver.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
+                                                                if is_gh {
+                                                                    this.begin_edit_github_link(
+                                                                        lnk_name.clone(),
+                                                                        lnk_ver.clone(),
+                                                                        old_repo.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                } else {
+                                                                    this.begin_link_github(
+                                                                        lnk_name.clone(),
+                                                                        lnk_ver.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }
                                                             },
                                                         )),
                                                     )

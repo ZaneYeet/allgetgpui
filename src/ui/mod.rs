@@ -206,7 +206,7 @@ pub struct ParcelApp {
     pub installed_category_filter: InstalledCategoryFilter,
     pub installed_unmanaged_only: bool,
     pub installed_selected: HashSet<(PackageManager, Arc<str>)>,
-    pub link_github_target: Option<(String, String)>,
+    pub link_github_target: Option<(String, String, Option<String>)>,
     pub link_github_input: Entity<InputState>,
     pub is_linking_github: bool,
     pub deep_clean_after_uninstall: bool,
@@ -1363,9 +1363,25 @@ impl ParcelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.link_github_target = Some((app_name, current_version));
+        self.link_github_target = Some((app_name, current_version, None));
         self.link_github_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn begin_edit_github_link(
+        &mut self,
+        app_name: String,
+        current_version: String,
+        old_repo: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prefill = old_repo.clone();
+        self.link_github_target = Some((app_name, current_version, Some(old_repo)));
+        self.link_github_input.update(cx, |input, cx| {
+            input.set_value(prefill, window, cx);
         });
         cx.notify();
     }
@@ -1377,7 +1393,7 @@ impl ParcelApp {
     }
 
     pub fn submit_link_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((app_name, cur_ver)) = self.link_github_target.clone() else {
+        let Some((app_name, cur_ver, editing_old_repo)) = self.link_github_target.clone() else {
             return;
         };
         let repo_input = self.link_github_input.read(cx).value().trim().to_string();
@@ -1387,10 +1403,24 @@ impl ParcelApp {
         self.is_linking_github = true;
         cx.notify();
 
+        let is_edit = editing_old_repo.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    crate::github::link_existing_app_to_github(&app_name, &cur_ver, &repo_input)
+                    if let Some(old_repo) = editing_old_repo {
+                        crate::github::update_github_app_link(
+                            &old_repo,
+                            &app_name,
+                            &cur_ver,
+                            &repo_input,
+                        )
+                    } else {
+                        crate::github::link_existing_app_to_github(
+                            &app_name,
+                            &cur_ver,
+                            &repo_input,
+                        )
+                    }
                 })
                 .await;
             let _ = this.update_in(cx, |state, window, cx| {
@@ -1398,12 +1428,16 @@ impl ParcelApp {
                 match res {
                     Ok(linked) => {
                         state.link_github_target = None;
+                        let title = if is_edit {
+                            format!("Updated GitHub link for {}", linked.name)
+                        } else {
+                            format!("Linked {} to GitHub", linked.name)
+                        };
                         window.push_notification(
-                            Notification::success(format!("Linked {} to GitHub", linked.name))
-                                .message(format!(
-                                    "Tracking {} for Windows release updates.",
-                                    linked.repo
-                                )),
+                            Notification::success(title).message(format!(
+                                "Tracking {} for Windows release updates.",
+                                linked.repo
+                            )),
                             cx,
                         );
                         state.trigger_scan(cx);
