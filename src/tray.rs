@@ -194,6 +194,13 @@ mod win {
         }
     }
 
+    pub fn is_main_window_visible() -> bool {
+        find_main_window().is_some_and(|hwnd| unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+        })
+    }
+
     /// Create a crisp 16×16 kraft cardboard box icon directly in memory (zero external `.ico` files).
     unsafe fn create_parcel_icon() -> HICON {
         const SIZE: usize = 16;
@@ -540,6 +547,18 @@ pub fn show_main_window() {
 pub fn hide_main_window() {
     #[cfg(target_os = "windows")]
     win::hide_main_window();
+}
+
+#[must_use]
+pub fn is_main_window_visible() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::is_main_window_visible()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
 }
 
 pub fn remove_tray() {

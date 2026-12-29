@@ -1,5 +1,6 @@
 mod deep_cleaner_view;
 pub mod icons;
+mod ignored_view;
 mod installed_view;
 mod queue_view;
 mod search_view;
@@ -156,6 +157,7 @@ pub struct UninstalledEntry {
 pub enum ActiveSection {
     Discover,
     Updates,
+    Ignored,
     Installed,
     DeepCleaner,
     Activity,
@@ -809,6 +811,39 @@ impl ParcelApp {
         self.trigger_search(window, cx);
     }
 
+    fn effective_availability(&self) -> ManagerAvailability {
+        let mut a = self.availability.clone();
+        if !self.settings.scoop_enabled {
+            a.scoop = false;
+            a.scoop_path = None;
+        }
+        if !self.settings.choco_enabled {
+            a.chocolatey = false;
+            a.choco_path = None;
+        }
+        if !self.settings.github_enabled {
+            a.github = false;
+        }
+        a
+    }
+
+    pub fn set_manager_enabled(
+        &mut self,
+        manager: PackageManager,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match manager {
+            PackageManager::Winget => return,
+            PackageManager::Scoop => self.settings.scoop_enabled = enabled,
+            PackageManager::Chocolatey => self.settings.choco_enabled = enabled,
+            PackageManager::GitHub => self.settings.github_enabled = enabled,
+        }
+        self.persist_settings();
+        self.trigger_scan(cx);
+        cx.notify();
+    }
+
     pub fn trigger_search(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().trim().to_string();
         if query.is_empty() {
@@ -824,7 +859,7 @@ impl ParcelApp {
         self.last_search_query = query.clone();
         self.is_searching = true;
         self.section = ActiveSection::Discover;
-        let availability = self.availability.clone();
+        let availability = self.effective_availability();
         cx.notify();
 
         let (search_tx, search_rx) = mpsc::channel::<Vec<PackageVariant>>();
@@ -961,7 +996,7 @@ impl ParcelApp {
         self.scan_revision = self.scan_revision.wrapping_add(1);
         let rev = self.scan_revision;
         self.is_scanning_updates = true;
-        let availability = self.availability.clone();
+        let availability = self.effective_availability();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1195,7 +1230,7 @@ impl ParcelApp {
         let reuse_fresh_scan = self
             .last_scan_at
             .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
-        let availability = self.availability.clone();
+        let availability = self.effective_availability();
 
         cx.spawn_in(window, async move |this, cx| {
             let cost = if pause_on_metered {
@@ -1957,9 +1992,12 @@ impl ParcelApp {
         self.installing_self_update = true;
         cx.notify();
 
+        let launch_foreground = tray::is_main_window_visible();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
-                .background_spawn(async move { download_and_run_self_update(&info) })
+                .background_spawn(async move {
+                    download_and_run_self_update(&info, launch_foreground)
+                })
                 .await;
             let _ = this.update_in(cx, |state, window, cx| {
                 state.installing_self_update = false;
@@ -2100,6 +2138,35 @@ impl ParcelApp {
             .get(&pkey)
             .copied()
             .unwrap_or(UpdatePolicy::AutoUpdate)
+    }
+
+    pub fn restore_policy_update(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.settings.package_policies.remove(key);
+        self.settings.ignored_versions.remove(key);
+        self.persist_settings();
+        self.trigger_scan(cx);
+    }
+
+    pub fn restore_skipped_update(
+        &mut self,
+        manager: PackageManager,
+        id: &str,
+        version: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.skipped_updates
+            .retain(|s| !(s.manager == manager && s.id == id && s.version == version));
+        cache::save_cache(&self.installed, &self.updates, &self.skipped_updates);
+        self.trigger_scan(cx);
+    }
+
+    pub fn restore_all_ignored(&mut self, cx: &mut Context<Self>) {
+        self.settings.package_policies.clear();
+        self.settings.ignored_versions.clear();
+        self.skipped_updates.clear();
+        self.persist_settings();
+        cache::save_cache(&self.installed, &self.updates, &self.skipped_updates);
+        self.trigger_scan(cx);
     }
 
     pub fn toggle_queue_paused(&mut self, cx: &mut Context<Self>) {
@@ -2501,6 +2568,24 @@ impl ParcelApp {
                         "Updates",
                         LucideIcon::RefreshCw,
                         update_count,
+                        cx,
+                    ))
+                    .child(self.nav_item(
+                        ActiveSection::Ignored,
+                        "Ignored",
+                        LucideIcon::CircleMinus,
+                        self.skipped_updates.len()
+                            + self
+                                .settings
+                                .package_policies
+                                .values()
+                                .filter(|p| {
+                                    matches!(
+                                        p,
+                                        UpdatePolicy::IgnoreThisUpdate | UpdatePolicy::PinVersion
+                                    )
+                                })
+                                .count(),
                         cx,
                     ))
                     .child(self.nav_item(
@@ -2994,6 +3079,10 @@ impl Render for ParcelApp {
                                 }
                                 ActiveSection::Updates => {
                                     updates_view::render_updates_view(self, window, cx)
+                                        .into_any_element()
+                                }
+                                ActiveSection::Ignored => {
+                                    ignored_view::render_ignored_view(self, window, cx)
                                         .into_any_element()
                                 }
                                 ActiveSection::Installed => {

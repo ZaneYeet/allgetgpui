@@ -13,13 +13,13 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("allgetgpui Installer")]
 [assembly: AssemblyDescription("Custom installer for allgetgpui — fast Rust + GPUI Windows package manager")]
 [assembly: AssemblyProduct("allgetgpui")]
-[assembly: AssemblyVersion("1.0.3.0")]
-[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyVersion("1.0.5.0")]
+[assembly: AssemblyFileVersion("1.0.5.0")]
 
 internal static class Program
 {
     private const string AppName = "allgetgpui";
-    private const string AppVersion = "1.0.3";
+    private const string AppVersion = "1.0.5";
     private const string ExeName = "allgetgpui.exe";
     private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\allgetgpui";
@@ -28,11 +28,17 @@ internal static class Program
     private static int Main(string[] args)
     {
         bool silent = false;
+        bool launchFg = false;
+        bool launchMin = false;
         foreach (string a in args)
         {
             string lower = a.ToLowerInvariant();
             if (lower == "/s" || lower == "--silent" || lower == "-s" || lower == "/quiet")
                 silent = true;
+            else if (lower == "/launch" || lower == "--launch")
+                launchFg = true;
+            else if (lower == "/launchmin" || lower == "--launch-minimized")
+                launchMin = true;
         }
 
         if (silent)
@@ -41,6 +47,20 @@ internal static class Program
             {
                 InstallPayload(null);
                 ApplyPostInstallOptions(true, true, true, false);
+                if (launchFg || launchMin)
+                {
+                    string exe = GetTargetExe();
+                    if (File.Exists(exe))
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = exe,
+                            Arguments = launchMin && !launchFg ? "--minimized" : "",
+                            WorkingDirectory = GetInstallDir(),
+                            UseShellExecute = true
+                        });
+                    }
+                }
                 return 0;
             }
             catch (Exception ex)

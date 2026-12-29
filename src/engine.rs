@@ -1570,8 +1570,14 @@ pub fn check_self_update() -> Option<SelfUpdateInfo> {
 }
 
 /// Download the verified GitHub Release installer (`https://github.com/ZaneYeet/allgetgpui/releases/download/...`)
-/// and launch it silently (`/S`) to update `allgetgpui` in place.
-pub fn download_and_run_self_update(info: &SelfUpdateInfo) -> Result<()> {
+/// and launch it silently to update `allgetgpui` in place.
+///
+/// - `launch_foreground = true`: reopens the main window after updating (`/S /LAUNCH`).
+/// - `launch_foreground = false`: restarts only the tray/background service (`/S /LAUNCHMIN`).
+pub fn download_and_run_self_update(
+    info: &SelfUpdateInfo,
+    launch_foreground: bool,
+) -> Result<()> {
     const ALLOWED_PREFIX: &str =
         "https://github.com/ZaneYeet/allgetgpui/releases/download/";
     if !info
@@ -1624,12 +1630,17 @@ pub fn download_and_run_self_update(info: &SelfUpdateInfo) -> Result<()> {
     let _ = std::fs::remove_file(&dest);
     std::fs::rename(&tmp, &dest)?;
 
+    let launch_flag = if launch_foreground {
+        "/LAUNCH"
+    } else {
+        "/LAUNCHMIN"
+    };
     logger::info(&format!(
-        "Launching self-update installer for v{}: {}",
+        "Launching self-update installer for v{} ({launch_flag}): {}",
         info.version,
         dest.display()
     ));
-    Command::new(&dest).arg("/S").spawn()?;
+    Command::new(&dest).args(["/S", launch_flag]).spawn()?;
     Ok(())
 }
 

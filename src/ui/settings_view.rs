@@ -326,7 +326,68 @@ pub fn render_settings_view(
                                                 ),
                                         )
                                         .child(if available {
-                                            Tag::success().outline().small().child("Detected").into_any_element()
+                                            if mgr == PackageManager::Winget {
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(Tag::success().outline().small().child("Detected"))
+                                                    .child(Tag::secondary().small().child("Core"))
+                                                    .into_any_element()
+                                            } else {
+                                                let enabled = app.settings.is_manager_enabled(mgr);
+                                                let app_count = app
+                                                    .installed
+                                                    .iter()
+                                                    .filter(|i| i.manager == mgr)
+                                                    .count();
+                                                let weak_sw = weak.clone();
+                                                h_flex()
+                                                    .gap_2p5()
+                                                    .items_center()
+                                                    .child(if enabled {
+                                                        Tag::success().outline().small().child("Enabled")
+                                                    } else {
+                                                        Tag::secondary().small().child("Disabled")
+                                                    })
+                                                    .child(
+                                                        Switch::new(SharedString::from(format!(
+                                                            "enable-mgr:{}",
+                                                            mgr.as_str()
+                                                        )))
+                                                        .checked(enabled)
+                                                        .on_change(move |checked, window, cx| {
+                                                            if *checked || app_count == 0 {
+                                                                let _ = weak_sw.update(cx, |this, cx| {
+                                                                    this.set_manager_enabled(mgr, *checked, cx);
+                                                                });
+                                                            } else {
+                                                                let title = format!("Disable {}?", mgr.display_label());
+                                                                let desc = format!(
+                                                                    "You have {app_count} app{} installed with {}. Updates for those apps will NOT be received while it is disabled.",
+                                                                    if app_count == 1 { "" } else { "s" },
+                                                                    mgr.display_label()
+                                                                );
+                                                                let w_ok = weak_sw.clone();
+                                                                window.open_alert_dialog(cx, move |alert, _, _| {
+                                                                    let w_in = w_ok.clone();
+                                                                    alert
+                                                                        .title(title.clone())
+                                                                        .description(desc.clone())
+                                                                        .confirm()
+                                                                        .ok_text("Disable")
+                                                                        .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                                                                        .on_ok(move |_, _, cx| {
+                                                                            let _ = w_in.update(cx, |this, cx| {
+                                                                                this.set_manager_enabled(mgr, false, cx);
+                                                                            });
+                                                                            true
+                                                                        })
+                                                                });
+                                                            }
+                                                        }),
+                                                    )
+                                                    .into_any_element()
+                                            }
                                         } else {
                                             Button::new(SharedString::from(format!("install-mgr:{}", mgr.as_str())))
                                                 .outline()

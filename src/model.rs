@@ -296,6 +296,9 @@ pub struct AppSettings {
     pub pre_elevate_on_action: bool,
     pub close_to_tray: bool,
     pub restore_point_before_bulk_update: bool,
+    pub scoop_enabled: bool,
+    pub choco_enabled: bool,
+    pub github_enabled: bool,
     /// Map of `"<manager>:<id>"` -> policy.
     pub package_policies: HashMap<String, UpdatePolicy>,
     /// Pinned/ignored versions keyed by `"<manager>:<id>"` -> version string.
@@ -314,8 +317,24 @@ impl Default for AppSettings {
             pre_elevate_on_action: true,
             close_to_tray: true,
             restore_point_before_bulk_update: false,
+            scoop_enabled: true,
+            choco_enabled: true,
+            github_enabled: true,
             package_policies: HashMap::new(),
             ignored_versions: HashMap::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    /// WinGet is the core manager and is always enabled; others can be toggled by the user.
+    #[must_use]
+    pub const fn is_manager_enabled(&self, manager: PackageManager) -> bool {
+        match manager {
+            PackageManager::Winget => true,
+            PackageManager::Scoop => self.scoop_enabled,
+            PackageManager::Chocolatey => self.choco_enabled,
+            PackageManager::GitHub => self.github_enabled,
         }
     }
 }
