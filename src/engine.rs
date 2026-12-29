@@ -1545,7 +1545,7 @@ pub fn check_self_update() -> Option<SelfUpdateInfo> {
         let (k, v) = line.split_once(':')?;
         k.trim().eq_ignore_ascii_case("location").then(|| v.trim())
     })?;
-    let tag_idx = location.find(TAG_PREFIX)?;
+    let tag_idx = location.to_ascii_lowercase().find(TAG_PREFIX)?;
     let tag = location[tag_idx + TAG_PREFIX.len()..].trim();
     if tag.is_empty()
         || !tag
@@ -1574,7 +1574,11 @@ pub fn check_self_update() -> Option<SelfUpdateInfo> {
 pub fn download_and_run_self_update(info: &SelfUpdateInfo) -> Result<()> {
     const ALLOWED_PREFIX: &str =
         "https://github.com/ZaneYeet/allgetgpui/releases/download/";
-    if !info.download_url.starts_with(ALLOWED_PREFIX) {
+    if !info
+        .download_url
+        .to_ascii_lowercase()
+        .starts_with(&ALLOWED_PREFIX.to_ascii_lowercase())
+    {
         return Err(ParcelError::Helper(
             "Refusing to download self-update from untrusted URL.".into(),
         ));

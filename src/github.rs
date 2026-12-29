@@ -89,11 +89,12 @@ pub fn save_github_apps(apps: &[GitHubApp]) {
     }
 }
 
-/// Parse and strictly validate a GitHub slug (`owner/repo`) from a URL or raw input.
+/// Parse and strictly validate a GitHub slug (`owner/repo`) from a URL or raw input (case-insensitive).
 #[must_use]
 pub fn parse_github_repo_slug(input: &str) -> Option<String> {
     let trimmed = input.trim().trim_end_matches('/');
-    let rest = if let Some(idx) = trimmed.find("github.com/") {
+    let trimmed_lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(idx) = trimmed_lower.find("github.com/") {
         &trimmed[idx + "github.com/".len()..]
     } else {
         trimmed
@@ -101,7 +102,12 @@ pub fn parse_github_repo_slug(input: &str) -> Option<String> {
     let mut parts = rest.split('/');
     let owner = parts.next()?.trim();
     let repo_raw = parts.next()?.trim();
-    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    let repo = if repo_raw.len() >= 4 && repo_raw[repo_raw.len() - 4..].eq_ignore_ascii_case(".git")
+    {
+        &repo_raw[..repo_raw.len() - 4]
+    } else {
+        repo_raw
+    };
     if owner.is_empty() || repo.is_empty() || owner.len() > 64 || repo.len() > 100 {
         return None;
     }
@@ -157,8 +163,8 @@ pub fn search_github_repos(query: &str) -> Vec<PackageVariant> {
     }
 
     // If the user pasted a direct `github.com/owner/repo` URL or `owner/repo` slug,
-    // resolve that exact repository directly (1 call, instant, accurate!).
-    if (trimmed.contains('/') || trimmed.contains("github.com/"))
+    // resolve that exact repository directly (case-insensitive, 0 API calls!).
+    if (trimmed.contains('/') || trimmed.to_ascii_lowercase().contains("github.com/"))
         && let Some(slug) = parse_github_repo_slug(trimmed)
     {
         if let Some(rel) = fetch_latest_windows_release(&slug, None) {
@@ -312,7 +318,7 @@ fn fetch_latest_windows_release_web(slug: &str) -> Option<GitHubRelease> {
         let (k, v) = line.split_once(':')?;
         k.trim().eq_ignore_ascii_case("location").then(|| v.trim())
     })?;
-    let tag_idx = location.find(TAG_PREFIX)?;
+    let tag_idx = location.to_ascii_lowercase().find(TAG_PREFIX)?;
     let tag = location[tag_idx + TAG_PREFIX.len()..].trim();
     if tag.is_empty()
         || !tag
@@ -403,7 +409,9 @@ pub fn scan_github_installed_and_updates() -> (Vec<InstalledApp>, Vec<UpdateItem
                 app.etag = rel.etag;
                 changed = true;
             }
-            if rel.tag != app.version && !rel.tag.is_empty() {
+            let tag_norm = rel.tag.trim().trim_start_matches(['v', 'V']);
+            let cur_norm = app.version.trim().trim_start_matches(['v', 'V']);
+            if !rel.tag.is_empty() && !tag_norm.eq_ignore_ascii_case(cur_norm) {
                 let tag_arc: Arc<str> = Arc::from(rel.tag.as_str());
                 avail = Some(tag_arc.clone());
                 updates.push(UpdateItem {
