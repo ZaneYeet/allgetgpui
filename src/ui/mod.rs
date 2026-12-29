@@ -204,6 +204,9 @@ pub struct ParcelApp {
     pub installed_category_filter: InstalledCategoryFilter,
     pub installed_unmanaged_only: bool,
     pub installed_selected: HashSet<(PackageManager, Arc<str>)>,
+    pub link_github_target: Option<(String, String)>,
+    pub link_github_input: Entity<InputState>,
+    pub is_linking_github: bool,
     pub deep_clean_after_uninstall: bool,
     pub deep_clean_pending: Vec<(String, String)>,
     pub deep_clean_input: Entity<InputState>,
@@ -224,6 +227,8 @@ pub struct ParcelApp {
     pub tasks: Vec<TaskItem>,
     pub queue_paused: bool,
     pub expanded_log_tasks: HashSet<u64>,
+    auto_completed_batch: usize,
+    manual_completed_batch: usize,
     next_task_id: u64,
     cancel_flags: HashMap<u64, Arc<AtomicBool>>,
     worker_tx: Sender<WorkerEvent>,
@@ -242,6 +247,7 @@ pub struct ParcelApp {
     _auto_update_task: Task<()>,
     _deferred_update_task: Task<()>,
     _self_update_task: Task<()>,
+    _batch_notify_task: Task<()>,
     _ram_task: Task<()>,
     _net_speed_task: Task<()>,
     _tray_task: Task<()>,
@@ -254,7 +260,7 @@ impl ParcelApp {
         apply_theme(settings.theme, Some(window), cx);
 
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search apps across Winget, Scoop (portable), and Chocolatey…")
+            InputState::new(window, cx).placeholder("Search Winget, Scoop, Chocolatey, or paste owner/repo from GitHub…")
         });
         let installed_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter installed apps…")
@@ -263,6 +269,16 @@ impl ParcelApp {
             InputState::new(window, cx)
                 .placeholder("Type an already-uninstalled app name (e.g. Playnite, Discord)…")
         });
+        let link_github_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste owner/repo or https://github.com/owner/repo…")
+        });
+        let link_github_sub =
+            cx.subscribe_in(&link_github_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_link_github(window, cx);
+                }
+            });
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -420,6 +436,98 @@ impl ParcelApp {
                     );
                     cx.notify();
                 });
+            }
+        });
+
+        // Lightweight watcher that emits a SINGLE batched notification when a queue of
+        // auto-updates or installs finishes — never spams 10 separate toasts.
+        let _batch_notify_task = cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(750))
+                .await;
+            let ready = this
+                .read_with(cx, |state, _| {
+                    let active = state.tasks.iter().any(|t| t.status.is_active());
+                    if active {
+                        (0, 0)
+                    } else {
+                        (state.auto_completed_batch, state.manual_completed_batch)
+                    }
+                })
+                .unwrap_or((0, 0));
+            if ready == (0, 0) {
+                continue;
+            }
+            let ok = this
+                .update_in(cx, |state, window, cx| {
+                    let auto_n = std::mem::take(&mut state.auto_completed_batch);
+                    let manual_n = std::mem::take(&mut state.manual_completed_batch);
+                    if auto_n > 0 {
+                        let title = if auto_n == 1 {
+                            "1 app was auto-updated".to_string()
+                        } else {
+                            format!("{auto_n} apps were auto-updated")
+                        };
+                        let weak_open = cx.entity().downgrade();
+                        window.push_notification(
+                            Notification::success(title)
+                                .message("Click Open Activity to see which apps were updated.")
+                                .delivery(NotificationDelivery::InAppAndSystem)
+                                .autohide(false)
+                                .action(move |_, _, _| {
+                                    Button::new("notif-open-activity-auto")
+                                        .primary()
+                                        .small()
+                                        .label("Open Activity")
+                                        .on_click({
+                                            let w = weak_open.clone();
+                                            move |_, _, cx| {
+                                                let _ = w.update(cx, |this, cx| {
+                                                    this.section = ActiveSection::Activity;
+                                                    tray::show_main_window();
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                }),
+                            cx,
+                        );
+                    }
+                    if manual_n > 0 {
+                        let title = if manual_n == 1 {
+                            "1 app installed / updated".to_string()
+                        } else {
+                            format!("{manual_n} apps installed / updated")
+                        };
+                        let weak_open = cx.entity().downgrade();
+                        window.push_notification(
+                            Notification::success(title)
+                                .message("Click Open Activity to view completed tasks.")
+                                .delivery(NotificationDelivery::InAppAndSystem)
+                                .action(move |_, _, _| {
+                                    Button::new("notif-open-activity-manual")
+                                        .outline()
+                                        .small()
+                                        .label("Open Activity")
+                                        .on_click({
+                                            let w = weak_open.clone();
+                                            move |_, _, cx| {
+                                                let _ = w.update(cx, |this, cx| {
+                                                    this.section = ActiveSection::Activity;
+                                                    tray::show_main_window();
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                }),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                })
+                .is_ok();
+            if !ok {
+                break;
             }
         });
 
@@ -598,6 +706,9 @@ impl ParcelApp {
             installed_category_filter: InstalledCategoryFilter::All,
             installed_unmanaged_only: false,
             installed_selected: HashSet::new(),
+            link_github_target: None,
+            link_github_input,
+            is_linking_github: false,
             deep_clean_after_uninstall: false,
             deep_clean_pending: Vec::new(),
             deep_clean_input,
@@ -616,6 +727,8 @@ impl ParcelApp {
             tasks: Vec::new(),
             queue_paused: false,
             expanded_log_tasks: HashSet::new(),
+            auto_completed_batch: 0,
+            manual_completed_batch: 0,
             next_task_id: 1,
             cancel_flags: HashMap::new(),
             worker_tx,
@@ -630,10 +743,11 @@ impl ParcelApp {
             _auto_update_task,
             _deferred_update_task,
             _self_update_task,
+            _batch_notify_task,
             _ram_task,
             _net_speed_task,
             _tray_task,
-            _subscriptions: vec![search_sub, filter_sub, deep_clean_sub],
+            _subscriptions: vec![search_sub, filter_sub, deep_clean_sub, link_github_sub],
         };
 
         // Detect package managers off the UI thread, then immediately kick off first update scan.
@@ -1205,6 +1319,72 @@ impl ParcelApp {
             item.selected = checked;
         }
         cx.notify();
+    }
+
+    pub fn begin_link_github(
+        &mut self,
+        app_name: String,
+        current_version: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.link_github_target = Some((app_name, current_version));
+        self.link_github_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_link_github(&mut self, cx: &mut Context<Self>) {
+        self.link_github_target = None;
+        self.is_linking_github = false;
+        cx.notify();
+    }
+
+    pub fn submit_link_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((app_name, cur_ver)) = self.link_github_target.clone() else {
+            return;
+        };
+        let repo_input = self.link_github_input.read(cx).value().trim().to_string();
+        if repo_input.is_empty() || self.is_linking_github {
+            return;
+        }
+        self.is_linking_github = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    crate::github::link_existing_app_to_github(&app_name, &cur_ver, &repo_input)
+                })
+                .await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                state.is_linking_github = false;
+                match res {
+                    Ok(linked) => {
+                        state.link_github_target = None;
+                        window.push_notification(
+                            Notification::success(format!("Linked {} to GitHub", linked.name))
+                                .message(format!(
+                                    "Tracking {} for Windows release updates.",
+                                    linked.repo
+                                )),
+                            cx,
+                        );
+                        state.trigger_scan(cx);
+                    }
+                    Err(err) => {
+                        window.push_notification(
+                            Notification::error("Could not link GitHub repo")
+                                .message(err.to_string()),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_installed_selected(
@@ -2078,6 +2258,16 @@ impl ParcelApp {
                                         Ok(()) => {
                                             item.status = TaskStatus::Completed;
                                             any_finished_ok = true;
+                                            if item.from_auto_update {
+                                                state.auto_completed_batch =
+                                                    state.auto_completed_batch.saturating_add(1);
+                                            } else if matches!(
+                                                item.kind,
+                                                TaskKind::Install | TaskKind::Update
+                                            ) {
+                                                state.manual_completed_batch =
+                                                    state.manual_completed_batch.saturating_add(1);
+                                            }
                                             if item.kind == TaskKind::Update {
                                                 let pkg_id = item.package_id.clone();
                                                 let mgr = item.manager;

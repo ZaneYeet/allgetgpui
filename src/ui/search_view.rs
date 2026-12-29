@@ -10,8 +10,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -73,7 +72,7 @@ pub fn render_search_view(app: &ParcelApp, _window: &mut Window, cx: &mut Contex
                                     div()
                                         .text_sm()
                                         .text_color(muted_fg)
-                                        .child("Searches Winget, Scoop (portable), and Chocolatey in parallel. Defaults to Winget."),
+                                        .child("Searches Winget, Scoop (portable), Chocolatey, and GitHub Releases (paste owner/repo or URL)."),
                                 ),
                         )
                         .when(!query_empty && !is_searching, |this| {
@@ -626,5 +625,6 @@ pub fn source_tag(manager: PackageManager) -> Tag {
         PackageManager::Winget => Tag::secondary().small().child("Winget"),
         PackageManager::Scoop => Tag::info().outline().small().child("Scoop (portable)"),
         PackageManager::Chocolatey => Tag::secondary().outline().small().child("Chocolatey"),
+        PackageManager::GitHub => Tag::secondary().outline().small().child("GitHub"),
     }
 }

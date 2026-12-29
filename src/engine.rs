@@ -64,6 +64,7 @@ fn locate_executable(manager: PackageManager) -> Option<Box<str>> {
                 .exists()
                 .then(|| fallback.to_string_lossy().into_owned().into_boxed_str())
         }),
+        PackageManager::GitHub => Some("curl.exe".into()),
     }
 }
 
@@ -96,6 +97,7 @@ pub fn detect_managers() -> ManagerAvailability {
         winget: winget_path.is_some(),
         scoop: scoop_path.is_some(),
         chocolatey: choco_path.is_some(),
+        github: true,
         winget_path,
         scoop_path,
         choco_path,
@@ -294,6 +296,26 @@ pub fn scan_installed_and_updates(
             .cmp(&b.name.to_ascii_lowercase())
     });
 
+    // Also include tracked GitHub Release apps & updates (ETag-cached).
+    // When an already-installed app has been linked to GitHub, replace its
+    // unmanaged/duplicate entry so it shows strictly as `GitHub` (not `Unmanaged`/`Winget`).
+    let (mut gh_installed, mut gh_updates) = crate::github::scan_github_installed_and_updates();
+    if !gh_installed.is_empty() {
+        let gh_keys: std::collections::HashSet<Arc<str>> = gh_installed
+            .iter()
+            .map(|a| a.canonical_key.clone())
+            .collect();
+        installed.retain(|i| !gh_keys.contains(&i.canonical_key));
+        raw_updates.retain(|u| !gh_keys.contains(&u.canonical_key));
+    }
+    installed.append(&mut gh_installed);
+    raw_updates.append(&mut gh_updates);
+    installed.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+
     let updates = deduplicate_updates(raw_updates, &installed);
     logger::info(&format!(
         "Scan complete: {} installed, {} updates, {} warnings",
@@ -362,6 +384,7 @@ fn build_args(
             let _ = silent;
             args
         }
+        PackageManager::GitHub => Vec::new(),
     }
 }
 
@@ -390,6 +413,18 @@ pub fn execute_package_local(
     // entries, and leftovers safely.
     if kind == TaskKind::ForceUninstall {
         return crate::uninstaller::force_uninstall_app(package_id, on_progress);
+    }
+
+    // GitHub Releases uses direct HTTPS asset download + install/extract (no CLI backend).
+    if manager == PackageManager::GitHub {
+        return match kind {
+            TaskKind::Install | TaskKind::Update => {
+                crate::github::install_github_app(package_id, on_progress)
+            }
+            TaskKind::Uninstall | TaskKind::ForceUninstall => {
+                crate::github::uninstall_github_app(package_id)
+            }
+        };
     }
 
     // For unmanaged MSIX\ entries, jump straight to native Remove-AppxPackage.
@@ -1146,6 +1181,7 @@ pub fn install_package_manager(manager: PackageManager) -> Result<()> {
                 })
             }
         }
+        PackageManager::GitHub => Ok(()),
     }
 }
 
@@ -1764,6 +1800,15 @@ pub fn search_all_streaming(
             scope.spawn(move || {
                 if let Ok(raw) = run_capture(exe, &["search", trimmed, "--limit-output"]) {
                     let _ = tx_c.send(parse_choco_search(&raw));
+                }
+            });
+        }
+        if availability.github {
+            let tx_g = tx.clone();
+            scope.spawn(move || {
+                let items = crate::github::search_github_repos(trimmed);
+                if !items.is_empty() {
+                    let _ = tx_g.send(items);
                 }
             });
         }

@@ -10,11 +10,17 @@ pub enum PackageManager {
     Winget = 0,
     Scoop = 1,
     Chocolatey = 2,
+    GitHub = 3,
 }
 
 impl PackageManager {
-    /// All managers in default priority order: WinGet, Scoop, Chocolatey.
-    pub const PRIORITY_ORDER: [Self; 3] = [Self::Winget, Self::Scoop, Self::Chocolatey];
+    /// All managers in default priority order: WinGet, Scoop, Chocolatey, GitHub Releases.
+    pub const PRIORITY_ORDER: [Self; 4] = [
+        Self::Winget,
+        Self::Scoop,
+        Self::Chocolatey,
+        Self::GitHub,
+    ];
 
     /// Display label including `(portable)` suffix for Scoop.
     #[must_use]
@@ -23,6 +29,7 @@ impl PackageManager {
             Self::Winget => "Winget",
             Self::Scoop => "Scoop (portable)",
             Self::Chocolatey => "Chocolatey",
+            Self::GitHub => "GitHub Releases",
         }
     }
 
@@ -33,6 +40,7 @@ impl PackageManager {
             Self::Winget => "Winget",
             Self::Scoop => "Scoop (portable)",
             Self::Chocolatey => "Choco",
+            Self::GitHub => "GitHub",
         }
     }
 
@@ -51,7 +59,7 @@ impl PackageManager {
     /// Whether this manager should always run unelevated to preserve user-space permissions.
     #[must_use]
     pub const fn runs_unelevated(self) -> bool {
-        matches!(self, Self::Scoop)
+        matches!(self, Self::Scoop | Self::GitHub)
     }
 
     #[must_use]
@@ -60,6 +68,7 @@ impl PackageManager {
             Self::Winget => "winget",
             Self::Scoop => "scoop",
             Self::Chocolatey => "choco",
+            Self::GitHub => "github",
         }
     }
 }
@@ -212,12 +221,13 @@ pub struct TaskItem {
     pub from_auto_update: bool,
 }
 
-/// Availability snapshot of the three package managers on this machine.
+/// Availability snapshot of the supported package managers on this machine.
 #[derive(Debug, Clone, Default)]
 pub struct ManagerAvailability {
     pub winget: bool,
     pub scoop: bool,
     pub chocolatey: bool,
+    pub github: bool,
     pub winget_path: Option<Box<str>>,
     pub scoop_path: Option<Box<str>>,
     pub choco_path: Option<Box<str>>,
@@ -230,6 +240,7 @@ impl ManagerAvailability {
             PackageManager::Winget => self.winget,
             PackageManager::Scoop => self.scoop,
             PackageManager::Chocolatey => self.chocolatey,
+            PackageManager::GitHub => self.github,
         }
     }
 
@@ -239,12 +250,16 @@ impl ManagerAvailability {
             PackageManager::Winget => self.winget_path.as_deref(),
             PackageManager::Scoop => self.scoop_path.as_deref(),
             PackageManager::Chocolatey => self.choco_path.as_deref(),
+            PackageManager::GitHub => Some("api.github.com"),
         }
     }
 
     #[must_use]
     pub fn available_count(&self) -> usize {
-        usize::from(self.winget) + usize::from(self.scoop) + usize::from(self.chocolatey)
+        usize::from(self.winget)
+            + usize::from(self.scoop)
+            + usize::from(self.chocolatey)
+            + usize::from(self.github)
     }
 }
 

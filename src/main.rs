@@ -6,6 +6,7 @@ mod dedup;
 mod elevation;
 mod engine;
 mod error;
+mod github;
 mod logger;
 mod memory;
 mod model;

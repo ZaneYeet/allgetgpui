@@ -316,6 +316,9 @@ fn render_update_row(
         crate::model::PackageManager::Winget => {
             format!("https://winget.run/pkg/{}", item.id.replace('.', "/"))
         }
+        crate::model::PackageManager::GitHub => {
+            format!("https://github.com/{}/releases", item.id)
+        }
     };
     let id_for_pol = id.clone();
     let ver_for_pol = available.clone();

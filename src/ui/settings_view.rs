@@ -340,6 +340,7 @@ pub fn render_settings_view(
                                                         PackageManager::Winget => "Opens the official Microsoft Store App Installer page for Winget.",
                                                         PackageManager::Scoop => "Runs the official https://get.scoop.sh installer in your user folder (no admin required).",
                                                         PackageManager::Chocolatey => "Runs the official https://community.chocolatey.org/install.ps1 script with Administrator permission.",
+                                                        PackageManager::GitHub => "GitHub Releases support is built in (uses curl.exe).",
                                                     };
                                                     let weak_ok = weak.clone();
                                                     window.open_alert_dialog(cx, move |alert, _, _| {

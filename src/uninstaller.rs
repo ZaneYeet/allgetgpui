@@ -116,7 +116,7 @@ pub fn categorize_app(app: &InstalledApp) -> AppCategory {
 #[must_use]
 pub fn is_package_manager_managed(app: &InstalledApp) -> bool {
     match app.manager {
-        PackageManager::Scoop | PackageManager::Chocolatey => true,
+        PackageManager::Scoop | PackageManager::Chocolatey | PackageManager::GitHub => true,
         PackageManager::Winget => {
             let id = app.id.as_ref();
             let upper = id.to_ascii_uppercase();
@@ -1223,11 +1223,149 @@ pub fn uninstall_via_system_fallbacks(
     })
 }
 
+fn remove_shortcuts_in_dir(
+    dir: &Path,
+    depth: usize,
+    name_norm: &str,
+    id_norm: &str,
+    removed: &mut usize,
+) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_reparse_point(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            remove_shortcuts_in_dir(&path, depth + 1, name_norm, id_norm, removed);
+            // If this subfolder is now empty and matches the app name, remove it too.
+            if let Some(sub_name) = path.file_name().and_then(|n| n.to_str())
+                && classify_match(sub_name, name_norm, id_norm, false).is_some()
+                && std::fs::read_dir(&path)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
+            {
+                let _ = std::fs::remove_dir(&path);
+            }
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext != "lnk" && ext != "url" {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if classify_match(stem, name_norm, id_norm, false).is_some() {
+            if std::fs::remove_file(&path).is_ok() {
+                logger::info(&format!("Removed stale shortcut: {}", path.display()));
+                *removed += 1;
+            }
+        }
+    }
+}
+
+/// Remove Start Menu, Desktop, Public Desktop, and Startup shortcuts matching the app
+/// so launchers (Flow Launcher, PowerToys Run, Windows Search) stop listing uninstalled apps.
+#[cfg(target_os = "windows")]
+fn remove_app_shortcuts(app_name: &str, package_id: &str) -> usize {
+    let (name_norm, id_norm) = leftover_tokens(app_name, package_id);
+    if name_norm.len() < 4 && id_norm.len() < 4 {
+        return 0;
+    }
+    let mut dirs = Vec::new();
+    if let Some(appdata) = dirs::config_dir() {
+        dirs.push(appdata.join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(desk) = dirs::desktop_dir() {
+        dirs.push(desk);
+    }
+    if let Ok(pub_dir) = std::env::var("PUBLIC") {
+        dirs.push(PathBuf::from(pub_dir).join("Desktop"));
+    }
+
+    let mut removed = 0usize;
+    for dir in dirs {
+        if dir.is_dir() {
+            remove_shortcuts_in_dir(&dir, 0, &name_norm, &id_norm, &mut removed);
+        }
+    }
+    removed
+}
+
+/// Remove `HKCU`/`HKLM\...\Run` autostart entries matching the app so it won't respawn in the tray.
+#[cfg(target_os = "windows")]
+fn remove_app_run_entries(app_name: &str, package_id: &str) -> usize {
+    use std::os::windows::process::CommandExt;
+
+    let (name_norm, id_norm) = leftover_tokens(app_name, package_id);
+    if name_norm.len() < 4 && id_norm.len() < 4 {
+        return 0;
+    }
+    let mut removed = 0usize;
+    for key in [
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+    ] {
+        let Ok(out) = Command::new("reg.exe")
+            .args(["query", key])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.to_ascii_uppercase().starts_with("HKEY_") {
+                continue;
+            }
+            // `reg query` format: `<ValueName>    REG_SZ    <Data>`
+            let Some((val_name, _)) = trimmed.split_once("    REG_") else {
+                continue;
+            };
+            let val_name = val_name.trim();
+            if classify_match(val_name, &name_norm, &id_norm, false).is_some() {
+                if let Ok(st) = Command::new("reg.exe")
+                    .args(["delete", key, "/v", val_name, "/f"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                    && st.success()
+                {
+                    logger::info(&format!("Removed autostart Run entry: {key}\\{val_name}"));
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
 /// Force-uninstall an app even when it has **no installer or a broken uninstaller**:
-/// 1. Removes MSIX/AppX if it is a Store package.
-/// 2. Safely removes the validated `InstallLocation` directory (no reparse points/system dirs).
-/// 3. Removes the app's `Uninstall` registry entry from `HKCU` or `HKLM`.
-/// 4. Deep-clean leftover scan runs automatically afterward.
+/// 1. Looks up real `DisplayName` / `InstallLocation` first.
+/// 2. Stops ALL matching running/tray processes (by ID, display name, and install directory).
+/// 3. Removes MSIX/AppX if it is a Store package.
+/// 4. Safely removes the validated `InstallLocation` directory (clearing read-only attributes).
+/// 5. Removes the app's `Uninstall` registry entry, `Run` autostart entries, and
+///    Start Menu / Desktop / Startup shortcuts (so Flow Launcher & search stop showing it).
+/// 6. Cleans matching leftover folders/registry keys.
 #[cfg(target_os = "windows")]
 pub fn force_uninstall_app(
     package_id: &str,
@@ -1239,9 +1377,20 @@ pub fn force_uninstall_app(
     let mut actions = 0usize;
     let mut errors = Vec::new();
 
-    // Step 0: Stop ALL running processes matching this package before touching any files.
+    // Lookup registry info FIRST so we have the real DisplayName (not just a GUID) and InstallLocation.
+    let reg_info = find_registry_uninstall_entry(package_id);
+    let display_name = reg_info
+        .as_ref()
+        .map(|i| i.display_name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| package_id.to_string());
+
+    // Step 0: Stop ALL running / tray processes matching ID, DisplayName, or InstallLocation.
     on_progress(ProgressSnapshot::initial("Stopping running processes…"));
     let _ = crate::engine::close_running_instances_for(package_id);
+    if display_name != package_id {
+        let _ = crate::engine::close_running_instances_for(&display_name);
+    }
 
     if package_id.to_ascii_uppercase().starts_with("MSIX\\") {
         on_progress(ProgressSnapshot::initial("Force removing MSIX/AppX…"));
@@ -1251,7 +1400,7 @@ pub fn force_uninstall_app(
         }
     }
 
-    if let Some(info) = find_registry_uninstall_entry(package_id) {
+    if let Some(info) = reg_info {
         // Step 1: Stop any remaining process running from InstallLocation, then delete it.
         if let Some(loc) = info.install_location.as_deref() {
             if let Some(safe_dir) = is_safe_install_location(loc) {
@@ -1311,9 +1460,15 @@ pub fn force_uninstall_app(
         }
     }
 
-    // Step 3: Remove any safe matching leftover folders/keys.
+    // Step 3: Remove stale Start Menu / Desktop / Startup shortcuts and autostart Run keys
+    // so Flow Launcher, PowerToys Run, Windows Search, and tray startup stop showing the app.
+    on_progress(ProgressSnapshot::initial("Removing shortcuts & startup entries…"));
+    actions += remove_app_shortcuts(&display_name, package_id);
+    actions += remove_app_run_entries(&display_name, package_id);
+
+    // Step 4: Remove any safe matching leftover folders/keys using real DisplayName + ID.
     on_progress(ProgressSnapshot::initial("Cleaning app leftovers…"));
-    let leftovers = scan_leftovers(&[(package_id.to_string(), package_id.to_string())]);
+    let leftovers = scan_leftovers(&[(display_name, package_id.to_string())]);
     let (removed_leftovers, leftover_errors) = delete_leftovers(&leftovers);
     actions += removed_leftovers;
     errors.extend(leftover_errors);

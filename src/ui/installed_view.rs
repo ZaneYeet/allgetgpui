@@ -93,6 +93,7 @@ pub fn render_installed_view(
         Some(PackageManager::Winget) => 1,
         Some(PackageManager::Scoop) => 2,
         Some(PackageManager::Chocolatey) => 3,
+        Some(PackageManager::GitHub) => 4,
     };
 
     let cat_tab_index = match filter_cat {
@@ -260,11 +261,13 @@ pub fn render_installed_view(
                                 .child(Tab::new().label("Winget"))
                                 .child(Tab::new().label("Scoop (portable)"))
                                 .child(Tab::new().label("Choco"))
+                                .child(Tab::new().label("GitHub"))
                                 .on_click(cx.listener(|this, ix, _, cx| {
                                     this.installed_source_filter = match ix {
                                         1 => Some(PackageManager::Winget),
                                         2 => Some(PackageManager::Scoop),
                                         3 => Some(PackageManager::Chocolatey),
+                                        4 => Some(PackageManager::GitHub),
                                         _ => None,
                                     };
                                     cx.notify();
@@ -343,6 +346,54 @@ pub fn render_installed_view(
                                 ),
                         ),
                 )
+                // Inline bar for linking an already-installed app to a GitHub repo
+                .when_some(app.link_github_target.clone(), |this, (target_name, target_ver)| {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded_lg()
+                            .bg(muted.opacity(0.6))
+                            .border_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .flex_shrink_0()
+                                    .child(SharedString::from(format!(
+                                        "Link “{target_name}” ({target_ver}) →"
+                                    ))),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&app.link_github_input).cleanable(true),
+                                ),
+                            )
+                            .child(
+                                Button::new("link-gh-submit")
+                                    .primary()
+                                    .small()
+                                    .label(if app.is_linking_github { "Linking…" } else { "Link" })
+                                    .loading(app.is_linking_github)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_link_github(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("link-gh-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_link_github(cx);
+                                    })),
+                            ),
+                    )
+                })
                 // BCU-style Deep Clean leftover review panel (skippable in 1 click)
                 .when(app.is_scanning_leftovers || !app.leftover_items.is_empty(), |this| {
                     let selected_leftovers = app
@@ -550,7 +601,7 @@ pub fn render_installed_view(
                                         .child(div().w(rems(9.0)).flex_shrink_0().child("Manager"))
                                         .child(
                                             div()
-                                                .w(rems(11.5))
+                                                .w(rems(14.5))
                                                 .flex_shrink_0()
                                                 .text_right()
                                                 .child("Action"),
@@ -672,11 +723,35 @@ pub fn render_installed_view(
                                         )
                                         .child(
                                             h_flex()
-                                                .w(rems(11.5))
+                                                .w(rems(14.5))
                                                 .flex_shrink_0()
                                                 .gap_1()
                                                 .justify_end()
                                                 .items_center()
+                                                .when(mgr != PackageManager::GitHub, |h| {
+                                                    let lnk_name = name.as_ref().to_string();
+                                                    let lnk_ver = entry.version.as_ref().to_string();
+                                                    h.child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "link-gh:{}:{id}",
+                                                            mgr.as_str()
+                                                        )))
+                                                        .ghost()
+                                                        .small()
+                                                        .label("Link")
+                                                        .tooltip("Link this app to a GitHub repo for updates")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.begin_link_github(
+                                                                    lnk_name.clone(),
+                                                                    lnk_ver.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
                                                 .child({
                                                     let open_name = name.clone();
                                                     let open_id = id.clone();
