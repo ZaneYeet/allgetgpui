@@ -60,7 +60,8 @@ pub fn github_store_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("allgetgpui").join("github_apps.json"))
 }
 
-/// Load tracked GitHub apps from disk.
+/// Load tracked GitHub apps from disk, automatically purging `allgetgpui` itself
+/// (which is managed strictly by the Settings self-update backend).
 #[must_use]
 pub fn load_github_apps() -> Vec<GitHubApp> {
     let Some(path) = github_store_path() else {
@@ -69,7 +70,13 @@ pub fn load_github_apps() -> Vec<GitHubApp> {
     let Ok(bytes) = fs::read(path) else {
         return Vec::new();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    let mut apps: Vec<GitHubApp> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let before = apps.len();
+    apps.retain(|a| !crate::model::is_self_app(&a.name, &a.repo));
+    if apps.len() != before {
+        save_github_apps(&apps);
+    }
+    apps
 }
 
 /// Atomically persist tracked GitHub apps to disk.

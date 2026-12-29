@@ -1102,6 +1102,9 @@ impl ParcelApp {
             })
         });
         new_updates.retain(|u| {
+            if crate::model::is_self_app(&u.name, &u.id) {
+                return false;
+            }
             if cache::is_skipped_update(
                 &self.skipped_updates,
                 u.manager,
