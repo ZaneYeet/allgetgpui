@@ -176,6 +176,25 @@ pub fn search_github_repos(query: &str) -> Vec<PackageVariant> {
         return Vec::new();
     }
 
+    // Only use the GitHub Search API for keyword queries >= 3 chars, with a minimal
+    // 10s cooldown & small per-query in-memory cache so we stay far below rate limits.
+    if trimmed.len() < 3 {
+        return Vec::new();
+    }
+    static LAST_SEARCH: std::sync::Mutex<Option<(std::time::Instant, String, Vec<PackageVariant>)>> =
+        std::sync::Mutex::new(None);
+    let query_key = trimmed.to_ascii_lowercase();
+    if let Ok(guard) = LAST_SEARCH.lock()
+        && let Some((at, last_q, last_res)) = guard.as_ref()
+    {
+        if *last_q == query_key && at.elapsed() < std::time::Duration::from_secs(120) {
+            return last_res.clone();
+        }
+        if at.elapsed() < std::time::Duration::from_secs(10) {
+            return Vec::new();
+        }
+    }
+
     let enc = percent_encode_query(trimmed);
     let url = format!(
         "https://api.github.com/search/repositories?q={enc}+in:name,description&sort=stars&order=desc&per_page=8"
@@ -208,7 +227,7 @@ pub fn search_github_repos(query: &str) -> Vec<PackageVariant> {
         return Vec::new();
     };
 
-    items
+    let results: Vec<PackageVariant> = items
         .iter()
         .filter_map(|item| {
             let full_name = item.get("full_name")?.as_str()?;
@@ -229,7 +248,11 @@ pub fn search_github_repos(query: &str) -> Vec<PackageVariant> {
                 source: Arc::from("github"),
             })
         })
-        .collect()
+        .collect();
+    if let Ok(mut guard) = LAST_SEARCH.lock() {
+        *guard = Some((std::time::Instant::now(), query_key, results.clone()));
+    }
+    results
 }
 
 /// Score a GitHub release asset for Windows desktop suitability (higher is better).
@@ -272,82 +295,87 @@ fn score_windows_asset(name: &str) -> Option<i32> {
     Some(score)
 }
 
-/// Fetch the latest Windows release asset for `owner/repo` using optional `ETag` caching.
-///
-/// Returns `Ok(None)` when GitHub responds `304 Not Modified` (does not consume rate limit).
-#[must_use]
-pub fn fetch_latest_windows_release(repo: &str, etag: Option<&str>) -> Option<GitHubRelease> {
-    let slug = parse_github_repo_slug(repo)?;
-    let url = format!("https://api.github.com/repos/{slug}/releases/latest");
-    let mut cmd = hidden_cmd("curl.exe");
-    cmd.args([
-        "-s",
-        "-L",
-        "-i",
-        "--max-time",
-        "8",
-        "-H",
-        "User-Agent: allgetgpui",
-        "-H",
-        "Accept: application/vnd.github+json",
-    ]);
-    if let Some(tag) = etag {
-        cmd.arg("-H").arg(format!("If-None-Match: {tag}"));
-    }
-    cmd.arg(&url)
+/// Rate-limit-free lookup using GitHub's web redirect (`releases/latest`) and
+/// `releases/expanded_assets/<tag>` fragment — never touches `api.github.com`.
+fn fetch_latest_windows_release_web(slug: &str) -> Option<GitHubRelease> {
+    const TAG_PREFIX: &str = "/releases/tag/";
+    let latest_url = format!("https://github.com/{slug}/releases/latest");
+    let head = hidden_cmd("curl.exe")
+        .args(["-s", "-I", "--max-time", "8", "-H", "User-Agent: allgetgpui", &latest_url])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !head.status.success() {
         return None;
     }
-
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let (headers, body) = raw
-        .split_once("\r\n\r\n")
-        .or_else(|| raw.split_once("\n\n"))?;
-    // Handle HTTP redirects by taking the last header block if needed.
-    if headers.lines().next().is_some_and(|l| l.contains(" 304")) {
-        return None;
-    }
-
-    let new_etag = headers.lines().find_map(|line| {
+    let headers = String::from_utf8_lossy(&head.stdout);
+    let location = headers.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("etag").then(|| v.trim().to_string())
-    });
+        k.trim().eq_ignore_ascii_case("location").then(|| v.trim())
+    })?;
+    let tag_idx = location.find(TAG_PREFIX)?;
+    let tag = location[tag_idx + TAG_PREFIX.len()..].trim();
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return None;
+    }
 
-    let val: serde_json::Value = serde_json::from_str(body).ok()?;
-    let tag = val.get("tag_name")?.as_str()?.trim().to_string();
-    let assets = val.get("assets")?.as_array()?;
+    let assets_url = format!("https://github.com/{slug}/releases/expanded_assets/{tag}");
+    let body_out = hidden_cmd("curl.exe")
+        .args(["-s", "-L", "--max-time", "8", "-H", "User-Agent: allgetgpui", &assets_url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !body_out.status.success() {
+        return None;
+    }
+    let html = String::from_utf8_lossy(&body_out.stdout);
+    let href_needle = format!("/{slug}/releases/download/{tag}/");
 
     let mut best: Option<(i32, String, String)> = None;
-    for asset in assets {
-        let (Some(name), Some(dl_url)) = (
-            asset.get("name").and_then(|v| v.as_str()),
-            asset.get("browser_download_url").and_then(|v| v.as_str()),
-        ) else {
-            continue;
-        };
-        if !dl_url.starts_with(DOWNLOAD_PREFIX) || !dl_url.contains("/releases/download/") {
+    let mut rest = html.as_ref();
+    while let Some(pos) = rest.find(&href_needle) {
+        let after = &rest[pos + href_needle.len()..];
+        let end = after
+            .find(|c: char| matches!(c, '"' | '\'' | '?' | '#' | ' ' | '<'))
+            .unwrap_or(after.len());
+        let name = &after[..end];
+        rest = &after[end..];
+        if name.is_empty() || name.contains('/') {
             continue;
         }
         let Some(score) = score_windows_asset(name) else {
             continue;
         };
+        let dl_url = format!("https://github.com/{slug}/releases/download/{tag}/{name}");
         if best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, name.to_string(), dl_url.to_string()));
+            best = Some((score, name.to_string(), dl_url));
         }
     }
 
     let (_, asset_name, download_url) = best?;
     Some(GitHubRelease {
-        repo: slug,
-        tag,
+        repo: slug.to_string(),
+        tag: tag.to_string(),
         asset_name,
         download_url,
-        etag: new_etag,
+        etag: None,
     })
+}
+
+/// Fetch the latest Windows release asset for `owner/repo`.
+///
+/// Always uses GitHub's rate-limit-free web endpoints (`releases/latest` redirect +
+/// `releases/expanded_assets/<tag>`). Never consumes `api.github.com` quota.
+#[must_use]
+pub fn fetch_latest_windows_release(repo: &str, _etag: Option<&str>) -> Option<GitHubRelease> {
+    let slug = parse_github_repo_slug(repo)?;
+    fetch_latest_windows_release_web(&slug)
 }
 
 /// Scan tracked GitHub apps for installed entries and available updates.

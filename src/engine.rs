@@ -1521,24 +1521,16 @@ fn parse_semver_triple(v: &str) -> (u64, u64, u64) {
 }
 
 /// Check GitHub Releases (`ZaneYeet/allgetgpui`) for a newer version than `CARGO_PKG_VERSION`.
+///
+/// Uses GitHub's `releases/latest` HTTP 302 redirect (`Location: .../releases/tag/vX.Y.Z`)
+/// instead of `api.github.com`, avoiding GitHub's 60 req/hr unauthenticated API rate limit.
 #[must_use]
 pub fn check_self_update() -> Option<SelfUpdateInfo> {
-    const API_URL: &str = "https://api.github.com/repos/ZaneYeet/allgetgpui/releases/latest";
-    const ALLOWED_PREFIX: &str =
-        "https://github.com/ZaneYeet/allgetgpui/releases/download/";
+    const LATEST_URL: &str = "https://github.com/ZaneYeet/allgetgpui/releases/latest";
+    const TAG_PREFIX: &str = "/releases/tag/";
 
     let output = hidden_command("curl.exe")
-        .args([
-            "-s",
-            "-L",
-            "--max-time",
-            "8",
-            "-H",
-            "User-Agent: allgetgpui",
-            "-H",
-            "Accept: application/vnd.github+json",
-            API_URL,
-        ])
+        .args(["-s", "-I", "--max-time", "8", "-H", "User-Agent: allgetgpui", LATEST_URL])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1548,29 +1540,32 @@ pub fn check_self_update() -> Option<SelfUpdateInfo> {
         return None;
     }
 
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let tag = json.get("tag_name")?.as_str()?;
-    let remote_ver = tag.trim().trim_start_matches(['v', 'V']);
-    let current_ver = env!("CARGO_PKG_VERSION");
-
-    if parse_semver_triple(remote_ver) <= parse_semver_triple(current_ver) {
+    let headers = String::from_utf8_lossy(&output.stdout);
+    let location = headers.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("location").then(|| v.trim())
+    })?;
+    let tag_idx = location.find(TAG_PREFIX)?;
+    let tag = location[tag_idx + TAG_PREFIX.len()..].trim();
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
         return None;
     }
 
-    let assets = json.get("assets")?.as_array()?;
-    let installer = assets.iter().find(|a| {
-        a.get("name")
-            .and_then(|n| n.as_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("allgetgpui-installer.exe"))
-    })?;
-    let url = installer.get("browser_download_url")?.as_str()?;
-    if !url.starts_with(ALLOWED_PREFIX) {
+    let remote_ver = tag.trim_start_matches(['v', 'V']);
+    let current_ver = env!("CARGO_PKG_VERSION");
+    if parse_semver_triple(remote_ver) <= parse_semver_triple(current_ver) {
         return None;
     }
 
     Some(SelfUpdateInfo {
         version: remote_ver.to_string(),
-        download_url: url.to_string(),
+        download_url: format!(
+            "https://github.com/ZaneYeet/allgetgpui/releases/download/{tag}/allgetgpui-installer.exe"
+        ),
     })
 }
 
