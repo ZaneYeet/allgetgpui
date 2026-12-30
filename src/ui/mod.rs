@@ -415,6 +415,10 @@ impl ParcelApp {
                     let ver = info.version.clone();
                     state.available_self_update = Some(info);
                     let weak_upd = cx.entity().downgrade();
+                    tray::show_system_notification(
+                        &format!("allgetgpui v{ver} is available"),
+                        "A newer release is ready on GitHub. Open Settings to update.",
+                    );
                     window.push_notification(
                         Notification::info(format!("allgetgpui v{ver} is available"))
                             .message("A newer release is ready on GitHub.")
@@ -470,6 +474,10 @@ impl ParcelApp {
                         } else {
                             format!("{auto_n} apps were auto-updated")
                         };
+                        tray::show_system_notification(
+                            &title,
+                            "Open allgetgpui → Activity to see which apps were updated.",
+                        );
                         let weak_open = cx.entity().downgrade();
                         window.push_notification(
                             Notification::success(title)
@@ -501,6 +509,10 @@ impl ParcelApp {
                         } else {
                             format!("{manual_n} apps installed / updated")
                         };
+                        tray::show_system_notification(
+                            &title,
+                            "Open allgetgpui → Activity to view completed tasks.",
+                        );
                         let weak_open = cx.entity().downgrade();
                         window.push_notification(
                             Notification::success(title)
@@ -1141,6 +1153,13 @@ impl ParcelApp {
                 "Metered connection detected; notifying user before updating {count} app(s)"
             ));
             self.metered_updates_pending = true;
+            tray::show_system_notification(
+                &format!(
+                    "{count} update{} waiting (metered network)",
+                    if count == 1 { "" } else { "s" }
+                ),
+                "Allow downloading updates on metered data, or wait for an unmetered network.",
+            );
             let weak_allow = cx.entity().downgrade();
             window.push_notification(
                 Notification::warning(format!(

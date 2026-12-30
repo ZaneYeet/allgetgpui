@@ -201,6 +201,48 @@ mod win {
         })
     }
 
+    /// Show a real native Windows 10/11 toast notification via WinRT `ToastNotificationManager`.
+    ///
+    /// Runs off the UI thread using a static, zero-interpolation PowerShell script with
+    /// XML-escaped title/body passed via environment variables (`ALLGETGPUI_TOAST_TITLE` /
+    /// `ALLGETGPUI_TOAST_BODY`). Uses Windows' built-in registered PowerShell AUMID so it
+    /// works reliably on unpackaged `.exe` builds without needing MSIX registration.
+    pub fn show_system_notification(title: &str, body: &str) {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SCRIPT: &str = "\
+$ErrorActionPreference='SilentlyContinue';\
+[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null;\
+[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime]|Out-Null;\
+$t=[System.Security.SecurityElement]::Escape($env:ALLGETGPUI_TOAST_TITLE);\
+$b=[System.Security.SecurityElement]::Escape($env:ALLGETGPUI_TOAST_BODY);\
+$xml=New-Object Windows.Data.Xml.Dom.XmlDocument;\
+$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>'+$t+'</text><text>'+$b+'</text></binding></visual></toast>');\
+$toast=[Windows.UI.Notifications.ToastNotification]::new($xml);\
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)";
+
+        let title_owned = title.to_string();
+        let body_owned = body.to_string();
+        let _ = std::thread::Builder::new()
+            .name("allgetgpui-toast".into())
+            .spawn(move || {
+                let status = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
+                    .env("ALLGETGPUI_TOAST_TITLE", title_owned)
+                    .env("ALLGETGPUI_TOAST_BODY", body_owned)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+                if let Err(err) = status {
+                    crate::logger::warn(&format!("Toast notification spawn failed: {err}"));
+                }
+            });
+    }
+
     /// Create a crisp 16×16 kraft cardboard box icon directly in memory (zero external `.ico` files).
     unsafe fn create_parcel_icon() -> HICON {
         const SIZE: usize = 16;
@@ -559,6 +601,14 @@ pub fn is_main_window_visible() -> bool {
     {
         true
     }
+}
+
+/// Show a native Windows notification via the system tray icon.
+pub fn show_system_notification(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    win::show_system_notification(title, body);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (title, body);
 }
 
 pub fn remove_tray() {
