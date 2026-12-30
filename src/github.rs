@@ -540,6 +540,7 @@ pub fn install_github_app(
         stage: format!("Installing {short_name}…"),
     });
 
+    let mut install_succeeded = false;
     if lower.ends_with(".msi") {
         let st = hidden_cmd("msiexec.exe")
             .args(["/i"])
@@ -552,10 +553,13 @@ pub fn install_github_app(
                 message: format!("MSI installer failed for {slug}."),
             });
         }
+        install_succeeded = true;
     } else if lower.ends_with(".exe") {
         // Run directly (no shell interpolation); standard silent switch first.
         let st = Command::new(&dest).arg("/S").status()?;
-        if !st.success() {
+        if st.success() {
+            install_succeeded = true;
+        } else {
             logger::warn(&format!(
                 "Silent install returned {:?} for {slug}; keeping downloaded file at {}",
                 st.code(),
@@ -581,6 +585,15 @@ pub fn install_github_app(
             )));
         }
         install_dir = Some(target_dir.to_string_lossy().into_owned());
+        install_succeeded = true;
+    }
+
+    // Purge the downloaded installer/archive once installation succeeds to save disk space.
+    if install_succeeded && fs::remove_file(&dest).is_ok() {
+        logger::info(&format!(
+            "Purged downloaded installer after successful install: {}",
+            dest.display()
+        ));
     }
 
     let mut tracked = load_github_apps();

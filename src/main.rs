@@ -61,6 +61,14 @@ fn main() {
         return;
     };
 
+    // Clean up any leftover self-update installer after a completed upgrade.
+    if let Some(upd_dir) = dirs::data_local_dir().map(|d| d.join("allgetgpui").join("updates")) {
+        let stale = upd_dir.join("allgetgpui-installer.exe");
+        if stale.is_file() {
+            let _ = std::fs::remove_file(stale);
+        }
+    }
+
     logger::info(&format!(
         "allgetgpui starting (pid={}, minimized={start_minimized}, elevated={})",
         std::process::id(),
