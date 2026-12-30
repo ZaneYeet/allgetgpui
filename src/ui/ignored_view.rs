@@ -33,7 +33,14 @@ pub fn render_ignored_view(
         .settings
         .package_policies
         .iter()
-        .filter(|(_, pol)| matches!(pol, UpdatePolicy::IgnoreThisUpdate | UpdatePolicy::PinVersion))
+        .filter(|(_, pol)| {
+            matches!(
+                pol,
+                UpdatePolicy::ManualOnly
+                    | UpdatePolicy::IgnoreThisUpdate
+                    | UpdatePolicy::PinVersion
+            )
+        })
         .filter_map(|(key, pol)| {
             let (mgr_str, id) = key.split_once(':')?;
             let mgr = match mgr_str {
@@ -160,6 +167,12 @@ pub fn render_ignored_view(
                                                     .children(policy_items.into_iter().enumerate().map(
                                                         |(ix, (key, mgr, id, pol, ver))| {
                                                             let badge = match pol {
+                                                                UpdatePolicy::ManualOnly => {
+                                                                    Tag::secondary()
+                                                                        .outline()
+                                                                        .small()
+                                                                        .child("Manual only")
+                                                                }
                                                                 UpdatePolicy::PinVersion => {
                                                                     Tag::warning()
                                                                         .outline()
@@ -170,9 +183,16 @@ pub fn render_ignored_view(
                                                                     .small()
                                                                     .child("Ignored"),
                                                             };
-                                                            let subtitle = match ver {
-                                                                Some(v) => format!("Ignored version: {v}"),
-                                                                None => "Updates paused for this app".to_string(),
+                                                            let subtitle = match (pol, ver) {
+                                                                (UpdatePolicy::ManualOnly, _) => {
+                                                                    "Auto-update disabled (still shown in Updates)".to_string()
+                                                                }
+                                                                (_, Some(v)) => {
+                                                                    format!("Ignored version: {v}")
+                                                                }
+                                                                (_, None) => {
+                                                                    "Updates paused for this app".to_string()
+                                                                }
                                                             };
                                                             h_flex()
                                                                 .w_full()

@@ -368,6 +368,9 @@ fn render_update_row(
                                 .child(SharedString::from(item.name.as_ref().to_string())),
                         )
                         .when_some(semver_badge, |h, tag| h.child(tag))
+                        .when(policy == UpdatePolicy::ManualOnly, |h| {
+                            h.child(Tag::secondary().outline().small().child("Manual"))
+                        })
                         .when(policy == UpdatePolicy::PinVersion, |h| {
                             h.child(Tag::warning().outline().small().child("Pinned"))
                         }),
@@ -603,12 +606,15 @@ fn render_update_row(
                                 .tooltip("Release notes & update policy")
                                 .dropdown_menu(move |menu, _, _| {
                                     let notes_url = notes_url.clone();
+                                    let id_man = id_for_pol.clone();
+                                    let ver_man = ver_for_pol.clone();
                                     let id_pin = id_for_pol.clone();
                                     let ver_pin = ver_for_pol.clone();
                                     let id_ign = id_for_pol.clone();
                                     let ver_ign = ver_for_pol.clone();
                                     let id_clr = id_for_pol.clone();
                                     let ver_clr = ver_for_pol.clone();
+                                    let w_man = weak_pol.clone();
                                     let w1 = weak_pol.clone();
                                     let w2 = weak_pol.clone();
                                     let w3 = weak_pol.clone();
@@ -624,6 +630,21 @@ fn render_update_row(
                                             }),
                                     )
                                     .separator()
+                                    .item(
+                                        PopupMenuItem::new("Stop auto-update (manual only)")
+                                            .checked(policy == UpdatePolicy::ManualOnly)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = w_man.update(cx, |this, cx| {
+                                                    this.set_package_policy(
+                                                        manager,
+                                                        &id_man,
+                                                        &ver_man,
+                                                        Some(UpdatePolicy::ManualOnly),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
                                     .item(
                                         PopupMenuItem::new("Pin current version")
                                             .checked(policy == UpdatePolicy::PinVersion)

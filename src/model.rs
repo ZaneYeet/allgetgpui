@@ -279,6 +279,7 @@ pub enum ThemePreference {
 pub enum UpdatePolicy {
     #[default]
     AutoUpdate,
+    ManualOnly,
     PinVersion,
     IgnoreThisUpdate,
 }

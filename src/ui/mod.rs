@@ -1189,7 +1189,11 @@ impl ParcelApp {
                 let policy = self.settings.package_policies.get(&pkey).copied();
                 !matches!(
                     policy,
-                    Some(UpdatePolicy::PinVersion | UpdatePolicy::IgnoreThisUpdate)
+                    Some(
+                        UpdatePolicy::ManualOnly
+                            | UpdatePolicy::PinVersion
+                            | UpdatePolicy::IgnoreThisUpdate
+                    )
                 ) && (u.manager.runs_unelevated()
                     || authorized
                     || u.manager == PackageManager::Winget)
@@ -2620,7 +2624,9 @@ impl ParcelApp {
                                 .filter(|p| {
                                     matches!(
                                         p,
-                                        UpdatePolicy::IgnoreThisUpdate | UpdatePolicy::PinVersion
+                                        UpdatePolicy::ManualOnly
+                                            | UpdatePolicy::IgnoreThisUpdate
+                                            | UpdatePolicy::PinVersion
                                     )
                                 })
                                 .count(),

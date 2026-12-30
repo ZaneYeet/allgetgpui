@@ -21,7 +21,7 @@ use gpui_kit::{
     Styled as _, Window, div, rems,
 };
 
-use crate::model::{InstalledApp, PackageManager, TaskKind};
+use crate::model::{InstalledApp, PackageManager, TaskKind, UpdatePolicy};
 use crate::ui::icons::render_app_icon;
 use crate::ui::search_view::source_tag;
 use crate::ui::skeletons::render_package_skeleton_rows;
@@ -634,6 +634,7 @@ pub fn render_installed_view(
                                     let is_selected =
                                         app.installed_selected.contains(&(mgr, id.clone()));
                                     let is_self = crate::model::is_self_app(&name, &id);
+                                    let is_manual_only = app.package_policy_for(mgr, &id) == UpdatePolicy::ManualOnly;
                                     let is_game = categorize_app(entry) == AppCategory::Games;
                                     let is_unmanaged = !is_self && !is_package_manager_managed(entry);
                                     let row_id = ElementId::from(SharedString::from(format!(
@@ -701,6 +702,14 @@ pub fn render_installed_view(
                                                                     .child("Self-update"),
                                                             )
                                                         })
+                                                        .when(is_manual_only, |this| {
+                                                            this.child(
+                                                                Tag::secondary()
+                                                                    .outline()
+                                                                    .small()
+                                                                    .child("No auto-update"),
+                                                            )
+                                                        })
                                                         .when(is_game, |this| {
                                                             this.child(
                                                                 Tag::primary()
@@ -752,11 +761,43 @@ pub fn render_installed_view(
                                                 .justify_end()
                                                 .items_center()
                                                 .when(!is_self, |h| {
+                                                    let au_id = id.clone();
+                                                    let au_ver = entry.version.clone();
                                                     let lnk_name = name.as_ref().to_string();
                                                     let lnk_ver = entry.version.as_ref().to_string();
                                                     let is_gh = mgr == PackageManager::GitHub;
                                                     let old_repo = entry.id.as_ref().to_string();
                                                     h.child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "auto-upd:{}:{id}",
+                                                            mgr.as_str()
+                                                        )))
+                                                        .ghost()
+                                                        .small()
+                                                        .label(if is_manual_only { "Auto: Off" } else { "Auto: On" })
+                                                        .tooltip(if is_manual_only {
+                                                            "Re-enable background auto-updates for this app"
+                                                        } else {
+                                                            "Stop background auto-updates for this app"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let next = if is_manual_only {
+                                                                    None
+                                                                } else {
+                                                                    Some(UpdatePolicy::ManualOnly)
+                                                                };
+                                                                this.set_package_policy(
+                                                                    mgr,
+                                                                    &au_id,
+                                                                    &au_ver,
+                                                                    next,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
                                                         Button::new(SharedString::from(format!(
                                                             "link-gh:{}:{id}",
                                                             mgr.as_str()

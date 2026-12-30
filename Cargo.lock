@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "allgetgpui"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "dirs 6.0.0",
  "getrandom 0.3.4",
